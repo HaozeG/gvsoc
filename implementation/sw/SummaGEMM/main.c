@@ -55,8 +55,14 @@ int main()
     flex_global_barrier_xy();
 
     // Output check after the timed region: unpadded m_valid x n_valid region of Z, row stride n_size.
+#ifdef GEMM_CHECK_ABS_TOL
+    // structural check (splitK): absolute tolerance only, see gemm_config.py
+    eoc_val = fp16_check_rows_strided_abs(Z_EADDR, Z_GADDR, GEMM_M_VALID, GEMM_N_VALID, GEMM_N_SIZE,
+                                          0, GEMM_CHECK_ABS_TOL, local(0));
+#else
     eoc_val = fp16_check_rows_strided(Z_EADDR, Z_GADDR, GEMM_M_VALID, GEMM_N_VALID, GEMM_N_SIZE,
                                       GEMM_CHECK_TOL_ULP, local(0));
+#endif
     flex_global_barrier_xy();
 
     /**************************************/

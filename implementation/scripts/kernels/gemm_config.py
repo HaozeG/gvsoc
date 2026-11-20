@@ -75,6 +75,13 @@ if not hasattr(gemm, "check_tol_ulp"):
 
 # Dealing with Input/Output matrix reshaping
 appendix = []
+# Optional absolute tolerance (structural check) for runs whose summation order differs from the golden's
+# replay, e.g. splitK (group partial sums added by the NoC reduction): an element is bad when |out - golden|
+# exceeds it, whatever its ULP distance. Emitted only when set, so other runs build exactly as before.
+if getattr(gemm, "check_abs_tol", 0):
+    appendix.append(f"#define GEMM_CHECK_ABS_TOL ({float(gemm.check_abs_tol)}f)")
+if "check_abs_tol" in vars(gemm):
+    del gemm.check_abs_tol
 if gemm.resha_x_from_enable:
     resha_x_m_size = gemm.resha_x_from_m
     resha_x_k_size = (gemm.m_size * gemm.k_size) // gemm.resha_x_from_m
