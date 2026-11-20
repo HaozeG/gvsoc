@@ -236,7 +236,10 @@ FlatAttentionInfo flat_attention_analyze(
     info.Br_s                   = info.flatten_shape_y / info.flatten_slice_y;
     info.Bc_s                   = info.flatten_shape_x / info.flatten_slice_x;
 #ifdef ATTN_FP16
-    info.sqrt_dim               = info.d == 256? 0x4C00 : info.d == 128? 0x2DAB : info.d == 64? 0x4800 : asm_fp16_sqrt_fp32((float)info.d);
+    // Score scale 1/sqrt(d), applied by vfmul.vf in flat_attention_vector_rowmax_MV_V. Upstream had 8.0 (0x4800)
+    // for d = 64 and 16.0 (0x4C00) for d = 256, i.e. sqrt(d) instead of 1/sqrt(d); d = 128 (0x2DAB) was right.
+    // The fallback still returns sqrt(d) (wrong, unused by the stage-1 shapes, all d = 64).
+    info.sqrt_dim               = info.d == 256? 0x2C00 : info.d == 128? 0x2DAB : info.d == 64? 0x3000 : asm_fp16_sqrt_fp32((float)info.d);
 #endif
 #ifdef ATTN_FP8
     info.sqrt_dim               = info.d == 256? 0x4C : info.d == 128? 0x49 : info.d == 64? 0x48 : asm_fp8_e5m2_sqrt_fp32((float)info.d);

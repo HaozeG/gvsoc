@@ -14,6 +14,14 @@
 #include "norm.h"
 #include "preload.h"
 #include "RMSNorm.h"
+#include "../common/fp16_check.h"
+
+// Structural output check against scripts/kernels/norm_preload.py: float64 x / rms(x) (the kernel has no weight
+// and no eps). 32 ULP (about 3 %) covers the fp16 sum of squares and the Newton rsqrt (|guess^2 - x| <= 0.001);
+// missing, zeroed or misplaced rows fail.
+#ifndef NORM_CHECK_TOL_ULP
+#define NORM_CHECK_TOL_ULP 32
+#endif
 
 int main()
 {
@@ -35,7 +43,12 @@ int main()
     if (flex_get_core_id() == 0 && flex_get_cluster_id() == 0) flex_timer_start();
     flex_global_barrier_xy();
     Dsv3RMSNormRun(&info);
+    flex_global_barrier_xy();  // stop the timer when the slowest cluster is done, not cluster 0
     if (flex_get_core_id() == 0 && flex_get_cluster_id() == 0) flex_timer_end();
+    flex_global_barrier_xy();
+
+    //check output (outside the timed region)
+    eoc_val = fp16_check_rows(O_EADDR, O_GADDR, NORM_M_SIZE, NORM_N_SIZE, NORM_CHECK_TOL_ULP, info.L1_Area);
     flex_global_barrier_xy();
 
     /**************************************/

@@ -382,8 +382,10 @@ void SummaGEMMRun(SummaGEMMInfo * info)
                             uint32_t start_id = (info->store_id < info->store_step)? 0 : info->store_id - info->store_step;
                             uint32_t bid = (start_id + info->store_id_offset) % info->summa_group_x;
                             uint32_t eid = (info->store_id + info->store_id_offset) % info->summa_group_x;
-                            if (((info->cluster_in_group_id_x >= bid && info->cluster_in_group_id_x < eid) && eid > bid) || \
-                                ((info->cluster_in_group_id_x >= bid || info->cluster_in_group_id_x < eid) && eid <= bid))
+                            // empty range (store_id == start_id, all clusters already stored this tile): bid == eid
+                            // would select every cluster and re-store the cleared Z buffer as zeros. Happens when K_iter * store_step > group_x. (bid == eid with a full range, store_step == group_x, still selects all.)
+                            if ((info->store_id > start_id) && (((info->cluster_in_group_id_x >= bid && info->cluster_in_group_id_x < eid) && eid > bid) || \
+                                ((info->cluster_in_group_id_x >= bid || info->cluster_in_group_id_x < eid) && eid <= bid)))
                             {
                                 if (info->group_reduction == 1)
                                 {

@@ -9,10 +9,13 @@
 # from a float64 LayerNorm.
 #
 import os
+import sys
 import argparse
 import importlib.util
 import numpy as np
 import preload as pld
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'utils'))
+from hbm_layout import HbmLayout  # shared placement rule and ELF64 writer (stage-1 spec §4.3)
 
 
 def import_module_from_path(module_path):
@@ -120,28 +123,14 @@ if __name__ == '__main__':
     I_np, G_np, B_np, O_golden = u16(x), u16(gamma), u16(beta), u16(golden)
     O_empty = np.zeros(I_np.shape, dtype=np.uint16)
 
-    # all arrays below 4 GiB: the preload ELF is 32-bit
-    I_addr = arch.hbm_start_base
-    O_eaddr = I_addr + I_np.nbytes
-    O_gaddr = O_eaddr + O_empty.nbytes
-    G_addr = (O_gaddr + O_golden.nbytes + 63) & ~63
-    B_addr = G_addr + G_np.nbytes
-    B_addr = (B_addr + 63) & ~63
-    assert B_addr + B_np.nbytes <= 1 << 32, "preload arrays must lie below 4 GiB (32-bit ELF)"
-    for name, addr in (("I_addr", I_addr), ("O_eaddr", O_eaddr), ("O_gaddr", O_gaddr),
-                       ("G_addr", G_addr), ("B_addr", B_addr)):
-        print(f"{name} = {addr: #x}")
-
-    pld.make_preload_elf(args.elf_path,
-        [I_np,   O_empty, O_golden, G_np,   B_np],
-        [I_addr, O_eaddr, O_gaddr,  G_addr, B_addr])
-
-    with open(args.header_path, 'w') as file:
-        file.write('#ifndef _LNORM_PRELOAD_H_\n')
-        file.write('#define _LNORM_PRELOAD_H_\n\n')
-        for name, addr in (("I_addr", I_addr), ("O_eaddr", O_eaddr), ("O_gaddr", O_gaddr),
-                           ("G_addr", G_addr), ("B_addr", B_addr)):
-            file.write(f'#define {name.upper()} ((uint64_t){addr: #x})\n')
-        file.write('\n#endif // _LNORM_PRELOAD_H_\n')
-
+    # HBM placement (stage-1 spec §4.3): input west; gamma, beta and output south; golden west
+    L = HbmLayout(arch)
+    L.alloc("I_addr", I_np, "west")
+    L.alloc("G_addr", G_np, "south")
+    L.alloc("B_addr", B_np, "south")
+    L.alloc("O_eaddr", O_empty, "south")
+    L.alloc("O_gaddr", O_golden, "west")
+    L.write_elf(args.elf_path)
+    L.write_header(args.header_path, '_LNORM_PRELOAD_H_')
+    print(L.summary())
     print(f'Header file "{args.header_path}" generated successfully.')

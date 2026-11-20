@@ -65,6 +65,13 @@ for module_path in [input_file]:
 
 # Generate the C header file
 gemm = SummaGEMM()
+# Output check: the unpadded (valid) shape inside the padded m/n/k, and the tolerance in fp16 ULP.
+for _d in ("m", "n", "k"):
+    if not hasattr(gemm, f"{_d}_valid"):
+        setattr(gemm, f"{_d}_valid", getattr(gemm, f"{_d}_size"))
+    assert 0 < getattr(gemm, f"{_d}_valid") <= getattr(gemm, f"{_d}_size"), f"{_d}_valid must be in (0, {_d}_size]"
+if not hasattr(gemm, "check_tol_ulp"):
+    gemm.check_tol_ulp = 0  # golden replays the RedMulE model's arithmetic bit-exactly
 
 # Dealing with Input/Output matrix reshaping
 appendix = []

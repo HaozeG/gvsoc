@@ -14,6 +14,7 @@
 #include "gemm.h"
 #include "preload.h"
 #include "SummaGEMM.h"
+#include "../common/fp16_check.h"
 
 int main()
 {
@@ -49,7 +50,13 @@ int main()
     if (flex_get_core_id() == 0 && flex_get_cluster_id() == 0) flex_timer_start();
     flex_global_barrier_xy();
     SummaGEMMRun(&info);
+    flex_global_barrier_xy();  // stop the timer when the slowest cluster is done, not cluster 0
     if (flex_get_core_id() == 0 && flex_get_cluster_id() == 0) flex_timer_end();
+    flex_global_barrier_xy();
+
+    // Output check after the timed region: unpadded m_valid x n_valid region of Z, row stride n_size.
+    eoc_val = fp16_check_rows_strided(Z_EADDR, Z_GADDR, GEMM_M_VALID, GEMM_N_VALID, GEMM_N_SIZE,
+                                      GEMM_CHECK_TOL_ULP, local(0));
     flex_global_barrier_xy();
 
     /**************************************/

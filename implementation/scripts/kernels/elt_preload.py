@@ -1,14 +1,17 @@
 #
 # Preload for the Eltwise kernel: real fp16 inputs and a golden that replays the kernel's
 # instruction sequence (one rounding per instruction; vfmacc rounds once).
-# Arrays are placed from hbm_start_base upward and must stay below 4 GiB (32-bit preload ELF).
+# Arrays are placed by the shared HBM layout (scripts/utils/hbm_layout.py) and written as a 64-bit ELF.
 #
 
 import os
+import sys
 import argparse
 import importlib.util
 import numpy as np
 import preload as pld
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'utils'))
+from hbm_layout import HbmLayout  # shared placement rule and ELF64 writer (stage-1 spec §4.3)
 
 H = np.float16
 F = np.float64
@@ -103,22 +106,13 @@ if __name__ == '__main__':
     x, z = elt_inputs(elt)
     golden = elt_fp16_replay(elt, x, z)
     u16 = lambda a: a.view(np.uint16)
-    I_addr = arch.hbm_start_base
-    O_eaddr = I_addr + x.nbytes
-    O_gaddr = O_eaddr + golden.nbytes
-    Z_addr = O_gaddr + golden.nbytes
-    end = Z_addr + (z.nbytes if z is not None else 0)
-    assert end <= 1 << 32, "preload arrays must lie below 4 GiB (32-bit ELF)"
-    arrays, addrs = [u16(x), np.zeros(golden.shape, dtype=np.uint16), u16(golden)], [I_addr, O_eaddr, O_gaddr]
-    if z is not None:
-        arrays.append(u16(z)); addrs.append(Z_addr)
-    pld.make_preload_elf(args.elf_path, arrays, addrs)
-
-    with open(args.header_path, 'w') as file:
-        file.write('#ifndef _ELT_PRELOAD_H_\n#define _ELT_PRELOAD_H_\n\n')
-        file.write(f'#define I_ADDR ((uint64_t){I_addr: #x})\n')
-        file.write(f'#define O_EADDR ((uint64_t){O_eaddr: #x})\n')
-        file.write(f'#define O_GADDR ((uint64_t){O_gaddr: #x})\n')
-        file.write(f'#define Z_ADDR ((uint64_t){Z_addr: #x})\n')
-        file.write('\n#endif // _ELT_PRELOAD_H_\n')
+    # HBM placement (stage-1 spec §4.3): input west; second operand Z and output south; golden west
+    L = HbmLayout(arch)
+    L.alloc("I_addr", u16(x), "west")
+    L.alloc("Z_addr", u16(z) if z is not None else np.zeros(0, dtype=np.uint16), "south")
+    L.alloc("O_eaddr", np.zeros(golden.shape, dtype=np.uint16), "south")
+    L.alloc("O_gaddr", u16(golden), "west")
+    L.write_elf(args.elf_path)
+    L.write_header(args.header_path, '_ELT_PRELOAD_H_')
+    print(L.summary())
     print(f'Header file "{args.header_path}" generated successfully.')

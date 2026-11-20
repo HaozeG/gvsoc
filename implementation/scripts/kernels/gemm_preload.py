@@ -27,6 +27,8 @@ import numpy as np
 import importlib.util
 from tqdm import tqdm
 import preload as pld
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'utils'))
+from hbm_layout import HbmLayout  # shared placement rule and ELF64 writer (stage-1 spec §4.3)
 
 def import_module_from_path(module_path):
     """
@@ -45,17 +47,37 @@ def import_module_from_path(module_path):
     return module
 
 def gen_gemm_preload_numpy_arrays(gemm):
-    dtype = np.uint8 if gemm.dtype == "fp8" else np.uint16
+    """Real fp16 inputs on the padded shape and an fp16 golden.
 
-    # Activation
-    X_np = np.ones((gemm.m_size,  gemm.k_size), dtype=dtype)
-    W_np = np.ones((gemm.k_size,  gemm.n_size), dtype=dtype)
-    Z_np = np.ones((gemm.m_size,  gemm.n_size), dtype=dtype)
-
-    Z_empty = np.zeros(Z_np.shape, dtype=Z_np.dtype)
-    Z_golden = Z_np
-
-    return X_np, W_np, Z_empty, Z_golden
+    X (m_size x k_size) and W (k_size x n_size) hold uniform random values in the valid region
+    (m_valid x k_valid, k_valid x n_valid) and zeros in the padding, so K padding adds nothing.
+    W is scaled by 1/sqrt(k_valid) to keep Z near unit size. The golden is the fp32 product of the
+    fp16 inputs, replaying the RedMulE model's rounding: each RedMulE call accumulates its K tile in fp32
+    on top of the fp16 partial sum and rounds to fp16 once (light_redmule.cpp, matmul_fp16), so the golden
+    rounds after every K tile, in ascending K order. Inside a tile the model adds the products one k at a
+    time in fp32 (product rounded to fp32, then added); the golden does the same, so it is bit-exact.
+    """
+    assert gemm.dtype == "fp16", "output check implemented for fp16 only"
+    for d in ("m", "n", "k"):
+        if not hasattr(gemm, f"{d}_valid"):
+            setattr(gemm, f"{d}_valid", getattr(gemm, f"{d}_size"))
+    M, N, K = gemm.m_size, gemm.n_size, gemm.k_size
+    m, n, k = gemm.m_valid, gemm.n_valid, gemm.k_valid
+    rng = np.random.default_rng(0)
+    X = np.zeros((M, K), dtype=np.float16)
+    W = np.zeros((K, N), dtype=np.float16)
+    X[:m, :k] = rng.uniform(-1.0, 1.0, (m, k)).astype(np.float16)
+    W[:k, :n] = (rng.uniform(-1.0, 1.0, (k, n)) / np.sqrt(k)).astype(np.float16)
+    Xf, Wf = X.astype(np.float32), W.astype(np.float32)
+    Z_golden = np.zeros((M, N), dtype=np.float16)
+    for k0 in range(0, K, gemm.k_tile):
+        acc = Z_golden.astype(np.float32)
+        for k in range(k0, min(k0 + gemm.k_tile, K)):
+            acc += Xf[:, k:k + 1] * Wf[k:k + 1, :]   # fp32 product, then fp32 add, as in fp16_fma
+        Z_golden = acc.astype(np.float16)
+    Z_empty = np.zeros((M, N), dtype=np.float16)
+    u16 = lambda a: np.ascontiguousarray(a).view(np.uint16)
+    return u16(X), u16(W), u16(Z_empty), u16(Z_golden)
 
 
 if __name__ == '__main__':
@@ -94,28 +116,13 @@ if __name__ == '__main__':
 
     # Generate the preload
     X_np, W_np, Z_empty, Z_golden = gen_gemm_preload_numpy_arrays(gemm)
-    X_addr = arch.hbm_start_base
-    W_addr = arch.hbm_start_base + arch.hbm_node_addr_space * 2 * arch.num_cluster_y + arch.hbm_node_addr_space * arch.num_cluster_x
-    Z_eaddr = X_addr + X_np.nbytes
-    Z_gaddr = W_addr + W_np.nbytes
-    print(f"X_addr = {X_addr: #x}")
-    print(f"Z_eaddr = {Z_eaddr: #x}")
-    print(f"W_addr = {W_addr: #x}")
-    print(f"Z_gaddr = {Z_gaddr: #x}")
-
-    dumnp = np.array([1,1,1,1,1])
-    pld.make_preload_elf(args.elf_path, 
-        [dumnp,   dumnp,    dumnp,  dumnp],
-        [X_addr,  Z_eaddr,  W_addr, Z_gaddr])
-
-    #generate preload header file
-    with open(args.header_path, 'w') as file:
-        file.write('#ifndef _GEMM_PRELOAD_H_\n')
-        file.write('#define _GEMM_PRELOAD_H_\n\n')
-        file.write(f'#define {"X_addr".upper()} ((uint64_t){X_addr: #x})\n')
-        file.write(f'#define {"Z_eaddr".upper()} ((uint64_t){Z_eaddr: #x})\n')
-        file.write(f'#define {"W_addr".upper()} ((uint64_t){W_addr: #x})\n')
-        file.write(f'#define {"Z_gaddr".upper()} ((uint64_t){Z_gaddr: #x})\n')
-        file.write('\n#endif // _GEMM_PRELOAD_H_\n')
-
+    # HBM placement (stage-1 spec §4.3): input X and output Z west, weights W and golden south
+    L = HbmLayout(arch)
+    L.alloc("X_addr", X_np, "west")
+    L.alloc("Z_eaddr", Z_empty, "west")
+    L.alloc("W_addr", W_np, "south")
+    L.alloc("Z_gaddr", Z_golden, "south")
+    L.write_elf(args.elf_path)
+    L.write_header(args.header_path, '_GEMM_PRELOAD_H_')
+    print(L.summary())
     print(f'Header file "{args.header_path}" generated successfully.')

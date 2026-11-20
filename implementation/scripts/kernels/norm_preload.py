@@ -27,6 +27,8 @@ import numpy as np
 import importlib.util
 from tqdm import tqdm
 import preload as pld
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'utils'))
+from hbm_layout import HbmLayout  # shared placement rule and ELF64 writer (stage-1 spec §4.3)
 
 def import_module_from_path(module_path):
     """
@@ -44,17 +46,24 @@ def import_module_from_path(module_path):
     globals().update(vars(module))
     return module
 
+def rmsnorm_inputs(m, n, seed=0):
+    """Rows with spread sigma in [0.3, 4] (log-spaced, cycled), mean 0. The kernel sums x^2 in fp16, so
+    sigma^2 * n has to stay well below 65504 (n = 960: sigma 4 gives about 15,000)."""
+    rng = np.random.default_rng(seed)
+    sigma = np.geomspace(0.3, 4.0, 16)[np.arange(m) % 16]
+    return (sigma[:, None] * rng.normal(size=(m, n))).astype(np.float16)
+
+
 def gen_rmsnorm_preload_numpy_arrays(norm):
-    dtype = np.uint8 if norm.dtype == "fp8" else np.uint16
-
-    # Activation
-    I_np = np.ones((norm.m_size,  norm.n_size), dtype=dtype)
-    O_np = np.ones((norm.m_size,  norm.n_size), dtype=dtype)
-
-    O_empty = np.zeros(O_np.shape, dtype=O_np.dtype)
-    O_golden = O_np
-
-    return I_np, O_empty, O_golden
+    """Structural check (stage-1 spec §4.3 item 6): golden = float64 x / rms(x), the kernel's formula (no weight,
+    no eps), rounded to fp16. Not a replay of the kernel's fp16 arithmetic; the check tolerance (NORM_CHECK_TOL_ULP,
+    main.c) covers fp16 summation and the Newton rsqrt, and catches missing or misplaced rows."""
+    if norm.dtype != "fp16":
+        raise ValueError("RMSNorm output check supports fp16 only")
+    x = rmsnorm_inputs(norm.m_size, norm.n_size)
+    xd = x.astype(np.float64)
+    golden = (xd / np.sqrt((xd ** 2).mean(axis=1, keepdims=True))).astype(np.float16)
+    return x.view(np.uint16), np.zeros(x.shape, dtype=np.uint16), golden.view(np.uint16)
 
 
 if __name__ == '__main__':
@@ -93,25 +102,12 @@ if __name__ == '__main__':
 
     # Generate the preload
     I_np, O_empty, O_golden = gen_rmsnorm_preload_numpy_arrays(norm)
-    I_addr = arch.hbm_start_base
-    O_eaddr = I_addr + I_np.nbytes
-    O_gaddr = O_eaddr + O_empty.nbytes
-    print(f"I_addr = {I_addr: #x}")
-    print(f"O_eaddr = {O_eaddr: #x}")
-    print(f"O_gaddr = {O_gaddr: #x}")
-
-    dumnp = np.array([1,1,1,1,1])
-    pld.make_preload_elf(args.elf_path, 
-        [dumnp,   dumnp,    dumnp],
-        [I_addr,  O_eaddr,  O_gaddr])
-
-    #generate preload header file
-    with open(args.header_path, 'w') as file:
-        file.write('#ifndef _NORM_PRELOAD_H_\n')
-        file.write('#define _NORM_PRELOAD_H_\n\n')
-        file.write(f'#define {"I_addr".upper()} ((uint64_t){I_addr: #x})\n')
-        file.write(f'#define {"O_eaddr".upper()} ((uint64_t){O_eaddr: #x})\n')
-        file.write(f'#define {"O_gaddr".upper()} ((uint64_t){O_gaddr: #x})\n')
-        file.write('\n#endif // _NORM_PRELOAD_H_\n')
-
+    # HBM placement (stage-1 spec §4.3): input west; output south; golden west
+    L = HbmLayout(arch)
+    L.alloc("I_addr", I_np, "west")
+    L.alloc("O_eaddr", O_empty, "south")
+    L.alloc("O_gaddr", O_golden, "west")
+    L.write_elf(args.elf_path)
+    L.write_header(args.header_path, '_NORM_PRELOAD_H_')
+    print(L.summary())
     print(f'Header file "{args.header_path}" generated successfully.')

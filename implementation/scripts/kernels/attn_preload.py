@@ -27,6 +27,8 @@ import numpy as np
 import importlib.util
 from tqdm import tqdm
 import preload as pld
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'utils'))
+from hbm_layout import HbmLayout  # shared placement rule and ELF64 writer (stage-1 spec §4.3)
 
 def import_module_from_path(module_path):
     """
@@ -44,19 +46,25 @@ def import_module_from_path(module_path):
     globals().update(vars(module))
     return module
 
-def gen_attention_preload_numpy_arrays(b, h, d, sq, skv, dt):
-    dtype = np.uint8 if dt == "fp8" else np.uint16
-
-    # Activation
-    Q_np = np.ones((b, h, sq,  d), dtype=dtype)
-    K_np = np.ones((b, h, skv, d), dtype=dtype)
-    V_np = np.ones((b, h, skv, d), dtype=dtype)
-    O_np = np.ones((b, h, sq,  d), dtype=dtype)
-
-    O_empty = np.zeros(O_np.shape, dtype=O_np.dtype)
-    O_golden = O_np
-
-    return Q_np, K_np, V_np, O_empty, O_golden
+def gen_attention_preload_numpy_arrays(b, h, d, sq, skv, dt, seed=0):
+    """Real inputs and a golden of the same padded, unmasked computation (stage-1 spec §4.2): per KV head,
+    O = softmax(Q K^T / sqrt(d)) V in float64, rounded to fp16. Q holds the query heads of one KV head stacked
+    along the sequence (q_sequence_length * speculative_length * num_head / num_head_group rows), so every row
+    attends to the same K and V. Layout (head, seq, d), K not transposed (the kernel transposes on chip)."""
+    if dt != "fp16":
+        raise ValueError("FlatAttention output check supports fp16 only")
+    rng = np.random.default_rng(seed)
+    Q = rng.normal(size=(b, h, sq, d)).astype(np.float16)
+    K = rng.normal(size=(b, h, skv, d)).astype(np.float16)
+    V = rng.normal(size=(b, h, skv, d)).astype(np.float16)
+    scale = np.float64(np.float16(1.0 / np.sqrt(d)))       # the kernel's fp16 constant
+    S = np.einsum("bhqd,bhkd->bhqk", Q.astype(np.float64), K.astype(np.float64)) * scale
+    S -= S.max(axis=-1, keepdims=True)
+    P = np.exp(S)
+    P /= P.sum(axis=-1, keepdims=True)
+    O = np.einsum("bhqk,bhkd->bhqd", P, V.astype(np.float64))
+    print(f"[attn] golden: max |O| {np.abs(O).max():.3f}, mean |O| {np.abs(O).mean():.3f}")
+    return Q.view(np.uint16), K.view(np.uint16), V.view(np.uint16),         np.zeros(O.shape, dtype=np.uint16), O.astype(np.float16).view(np.uint16)
 
 
 if __name__ == '__main__':
@@ -103,32 +111,15 @@ if __name__ == '__main__':
 
     #generate numpy array
     Q_np, K_np, V_np, O_empty, O_golden = gen_attention_preload_numpy_arrays(batch_size, effective_head, head_dimemsion, q_sequence_length, kv_sequence_length, dtype)
-    Q_addr = arch.hbm_start_base
-    O_eaddr = Q_addr + Q_np.nbytes
-    O_gaddr = O_eaddr + O_empty.nbytes
-    K_addr = arch.hbm_start_base + arch.hbm_node_addr_space * 2 * arch.num_cluster_y + arch.hbm_node_addr_space * arch.num_cluster_x
-    V_addr = K_addr + K_np.nbytes
-    print(f"Q_addr = {Q_addr: #x}")
-    print(f"O_eaddr = {O_eaddr: #x}")
-    print(f"O_gaddr = {O_gaddr: #x}")
-    print(f"K_addr = {K_addr: #x}")
-    print(f"V_addr = {V_addr: #x}")
-
-    dumnp = np.array([1,1,1,1,1])
-    pld.make_preload_elf(args.elf_path, 
-        [dumnp,   dumnp,  dumnp,  dumnp,   dumnp],
-        [Q_addr,  K_addr, V_addr, O_eaddr, O_gaddr])
-
-    #generate preload header file
-    with open(args.header_path, 'w') as file:
-        file.write('#ifndef _ATTN_PRELOAD_H_\n')
-        file.write('#define _ATTN_PRELOAD_H_\n\n')
-        file.write(f'#define {"Q_addr".upper()} ((uint64_t){Q_addr: #x})\n')
-        file.write(f'#define {"O_eaddr".upper()} ((uint64_t){O_eaddr: #x})\n')
-        file.write(f'#define {"O_gaddr".upper()} ((uint64_t){O_gaddr: #x})\n')
-        file.write(f'#define {"K_addr".upper()} ((uint64_t){K_addr: #x})\n')
-        file.write(f'#define {"V_addr".upper()} ((uint64_t){V_addr: #x})\n')
-        file.write('\n#endif // _ATTN_PRELOAD_H_\n')
-
+    # HBM placement (stage-1 spec §4.3): Q and output O west, K, V and golden south
+    L = HbmLayout(arch)
+    L.alloc("Q_addr", Q_np, "west")
+    L.alloc("O_eaddr", O_empty, "west")
+    L.alloc("K_addr", K_np, "south")
+    L.alloc("V_addr", V_np, "south")
+    L.alloc("O_gaddr", O_golden, "south")
+    L.write_elf(args.elf_path)
+    L.write_header(args.header_path, '_ATTN_PRELOAD_H_')
+    print(L.summary())
     print(f'Header file "{args.header_path}" generated successfully.')
 

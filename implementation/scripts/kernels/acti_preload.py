@@ -27,6 +27,8 @@ import numpy as np
 import importlib.util
 from tqdm import tqdm
 import preload as pld
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'utils'))
+from hbm_layout import HbmLayout  # shared placement rule and ELF64 writer (stage-1 spec §4.3)
 
 def import_module_from_path(module_path):
     """
@@ -185,41 +187,15 @@ if __name__ == '__main__':
 
     # Generate the preload
     I_np, G_np, B_np, O_empty, O_golden = gen_acti_preload_numpy_arrays(acti)
-    I_addr = arch.hbm_start_base
-    O_eaddr = I_addr + I_np.nbytes
-    O_gaddr = O_eaddr + O_empty.nbytes
-    # The preload ELF is 32-bit: an address at or above 4 GiB is truncated and
-    # lands on top of other arrays. The previous gate address,
-    # hbm_start_base + hbm_node_addr_space * (2 * num_cluster_y + num_cluster_x)
-    # = 0x9c0000000 on the default arch, truncated to 0xc0000000 = I_addr.
-    # Place gate and bias after the golden instead.
-    G_addr = O_gaddr + O_golden.nbytes
-    B_addr = G_addr + G_np.nbytes
-    assert B_addr + B_np.nbytes <= 1 << 32, "preload arrays must lie below 4 GiB (32-bit ELF)"
-    print(f"I_addr = {I_addr: #x}")
-    print(f"O_eaddr = {O_eaddr: #x}")
-    print(f"O_gaddr = {O_gaddr: #x}")
-    print(f"G_addr = {G_addr: #x}")
-    print(f"B_addr = {B_addr: #x}")
-
-    # Real data so that main.c can compare O_EADDR against O_GADDR.
-    # Gate and bias arrays are written only when enabled.
-    arrays, addrs = [I_np, O_empty, O_golden], [I_addr, O_eaddr, O_gaddr]
-    if acti.gate_enable:
-        arrays.append(G_np); addrs.append(G_addr)
-    if acti.bias_enable:
-        arrays.append(B_np); addrs.append(B_addr)
-    pld.make_preload_elf(args.elf_path, arrays, addrs)
-
-    #generate preload header file
-    with open(args.header_path, 'w') as file:
-        file.write('#ifndef _ACTI_PRELOAD_H_\n')
-        file.write('#define _ACTI_PRELOAD_H_\n\n')
-        file.write(f'#define {"I_addr".upper()} ((uint64_t){I_addr: #x})\n')
-        file.write(f'#define {"O_eaddr".upper()} ((uint64_t){O_eaddr: #x})\n')
-        file.write(f'#define {"O_gaddr".upper()} ((uint64_t){O_gaddr: #x})\n')
-        file.write(f'#define {"G_addr".upper()} ((uint64_t){G_addr: #x})\n')
-        file.write(f'#define {"B_addr".upper()} ((uint64_t){B_addr: #x})\n')
-        file.write('\n#endif // _ACTI_PRELOAD_H_\n')
-
+    # HBM placement (stage-1 spec §4.3): input west; gate, bias and output south; golden west
+    L = HbmLayout(arch)
+    empty = np.zeros(0, dtype=np.uint16)
+    L.alloc("I_addr", I_np, "west")
+    L.alloc("G_addr", G_np if acti.gate_enable else empty, "south")
+    L.alloc("B_addr", B_np if acti.bias_enable else empty, "south")
+    L.alloc("O_eaddr", O_empty, "south")
+    L.alloc("O_gaddr", O_golden, "west")
+    L.write_elf(args.elf_path)
+    L.write_header(args.header_path, '_ACTI_PRELOAD_H_')
+    print(L.summary())
     print(f'Header file "{args.header_path}" generated successfully.')

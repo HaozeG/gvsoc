@@ -33,25 +33,35 @@ static inline uint32_t fp16_is_nan(uint16_t u)
     return ((u & 0x7c00) == 0x7c00) && (u & 0x03ff);
 }
 
-uint32_t fp16_check_rows(
+/*
+ * As fp16_check_rows, but rows are row_stride_elems apart in memory and only the first
+ * row_elems of each row are compared (the unpadded region of a padded matrix).
+ */
+uint32_t fp16_check_rows_strided_abs(
     uint64_t out_addr,
     uint64_t gold_addr,
     uint32_t num_rows,
     uint32_t row_elems,
+    uint32_t row_stride_elems,
     uint32_t tol_ulp,
+    float abs_tol,
     uint32_t l1_base)
 {
     uint32_t row_bytes = 2 * row_elems;
+    uint64_t row_stride_bytes = 2 * (uint64_t)row_stride_elems;
     uint32_t l1_out    = l1_base;
     uint32_t l1_gold   = l1_base + row_bytes;
     uint32_t bad = 0, nan = 0, max_ulp = 0, rows = 0;
+#ifdef FP16_CHECK_VERBOSE
+    uint16_t dbg_o[4] = {0}, dbg_g[4] = {0}; uint32_t dbg_r = 0;
+#endif
 
     for (uint32_t r = flex_get_cluster_id(); r < num_rows; r += ARCH_NUM_CLUSTER)
     {
         if (flex_is_dm_core())
         {
-            flex_dma_async_1d(l1_out,  out_addr  + (uint64_t)r * row_bytes, row_bytes);
-            flex_dma_async_1d(l1_gold, gold_addr + (uint64_t)r * row_bytes, row_bytes);
+            flex_dma_async_1d(l1_out,  out_addr  + (uint64_t)r * row_stride_bytes, row_bytes);
+            flex_dma_async_1d(l1_gold, gold_addr + (uint64_t)r * row_stride_bytes, row_bytes);
             flex_dma_async_wait_all();
         }
         flex_intra_cluster_sync();
@@ -59,6 +69,9 @@ uint32_t fp16_check_rows(
         {
             uint16_t * o = (uint16_t *)l1_out;
             uint16_t * g = (uint16_t *)l1_gold;
+#ifdef FP16_CHECK_VERBOSE
+            if (rows == 0) { dbg_r = r; for (int k = 0; k < 4; ++k) { dbg_o[k] = o[k * (row_elems / 4)]; dbg_g[k] = g[k * (row_elems / 4)]; } }
+#endif
             for (uint32_t i = 0; i < row_elems; ++i)
             {
                 if (fp16_is_nan(g[i])) continue;
@@ -70,12 +83,8 @@ uint32_t fp16_check_rows(
                 {
                     float diff = fp16_to_float(o[i]) - fp16_to_float(g[i]);
                     if (diff < 0) diff = -diff;
-                    if (diff > 6.103515625e-05f)
+                    if (diff > abs_tol)
                     {
-#ifdef FP16_CHECK_VERBOSE
-                        if (bad < 8 && flex_get_cluster_id() == 0) printf("[check] c%d row %d col %d: out 0x%x gold 0x%x\n",
-                                            flex_get_cluster_id(), r, i, o[i], g[i]);
-#endif
                         bad++;
                     }
                 }
@@ -91,10 +100,34 @@ uint32_t fp16_check_rows(
         {
             printf("[check] cluster %d: rows %d, bad %d (nan %d), max_ulp %d, tol_ulp %d\n",
                    c, rows, bad, nan, max_ulp, tol_ulp);
+#ifdef FP16_CHECK_VERBOSE
+            printf("[dbg] row %d: out %x %x %x %x gold %x %x %x %x\n", dbg_r, dbg_o[0], dbg_o[1], dbg_o[2], dbg_o[3],
+                   dbg_g[0], dbg_g[1], dbg_g[2], dbg_g[3]);
+#endif
         }
         flex_global_barrier_xy();
     }
     return bad;
+}
+
+/* Exact-replay checks: an element is bad only if it is more than tol_ulp ULP and more than the smallest
+ * normal fp16 (6.1e-5) away from the golden. */
+uint32_t fp16_check_rows_strided(uint64_t out_addr, uint64_t gold_addr, uint32_t num_rows, uint32_t row_elems,
+                                 uint32_t row_stride_elems, uint32_t tol_ulp, uint32_t l1_base)
+{
+    return fp16_check_rows_strided_abs(out_addr, gold_addr, num_rows, row_elems, row_stride_elems, tol_ulp,
+                                       6.103515625e-05f, l1_base);
+}
+
+uint32_t fp16_check_rows(
+    uint64_t out_addr,
+    uint64_t gold_addr,
+    uint32_t num_rows,
+    uint32_t row_elems,
+    uint32_t tol_ulp,
+    uint32_t l1_base)
+{
+    return fp16_check_rows_strided(out_addr, gold_addr, num_rows, row_elems, row_elems, tol_ulp, l1_base);
 }
 
 #endif

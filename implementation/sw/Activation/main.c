@@ -44,6 +44,7 @@ int main()
     if (flex_get_core_id() == 0 && flex_get_cluster_id() == 0) flex_timer_start();
     flex_global_barrier_xy();
     ActivationRun(&info);
+    flex_global_barrier_xy();  // stop the timer when the slowest cluster is done, not cluster 0
     if (flex_get_core_id() == 0 && flex_get_cluster_id() == 0) flex_timer_end();
     flex_global_barrier_xy();
 
