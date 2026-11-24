@@ -183,6 +183,21 @@ void EltwiseRun(EltwiseInfo *info)
     const uint32_t n = info->num_local;     /* same on every core of a cluster: equal barrier counts */
     if (n == 0) return;
 
+#if defined(ELT_OP_PIXEL_SHUFFLE)
+    /* data movement only, no compute to hide: load then store each row, as in stage 1. The pipelined loop was
+       slower here (17.6 us, and 17.8 us with store and load serialised, vs 16.3 us; cause not found). */
+    if (flex_is_dm_core()) {
+        for (uint32_t j = 0; j < n; j++) {
+            elt_load_row(info, j);
+            flex_dma_async_wait_all();
+            flex_dma_async_1d(info->Output + (info->start_token + j * ARCH_NUM_CLUSTER) * info->row_bytes,
+                              info->L1_I[j % 3], info->row_bytes);
+            flex_dma_async_wait_all();
+        }
+    }
+    return;
+#endif
+
     /* prologue: row 0, and the bias row (the same for every row) */
     if (flex_is_dm_core()) {
 #if defined(ELT_OP_BIAS)
