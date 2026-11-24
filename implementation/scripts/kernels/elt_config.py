@@ -37,6 +37,12 @@ if elt.op == "pixel_shuffle":
     assert elt.grid % elt.pix_scale == 0 and elt.n_size % (elt.pix_scale ** 2) == 0 and elt.m_size % (g * g) == 0
 if elt.op == "rope":
     assert elt.head_dim % 8 == 0 and elt.n_size % elt.head_dim == 0 and elt.head_dim // 2 <= 1024
+# pipeline = 1: the pipelined row schedule (ELT_PIPELINE, see Eltwise.h); absent or 0: the stage-1 schedule. Written
+# only when set, so stage-1 configurations give the same header as before.
+if not getattr(elt, "pipeline", 0):
+    elt.__dict__.pop("pipeline", None)
+else:
+    elt.pipeline = 1
 alpha_h = int(np.array(elt.alpha, dtype=np.float16).view(np.uint16))
 del elt.alpha
 elt.alpha_h = alpha_h
