@@ -1,8 +1,11 @@
 // Elementwise row operators on Spatz: add, bias, scale, axpy, rope.
 //
-// Same scheme as Activation: rows are dealt round-robin to the clusters; per row the DM core
-// loads the row and its second operand into L1, the Spatz cores each process a slice, and the
-// DM core stores the row back.
+// Rows are dealt round-robin to the clusters. Per cluster the rows are pipelined: while the
+// Spatz cores process row j in place, the DM core stores row j-1 and loads row j+1 (and its
+// second operand), then waits for both; one cluster barrier per row. The row is computed in
+// place, so three row buffers are needed: with two, the store of j-1 and the load of j+1 would
+// share a buffer, and bare_dma_wait_all cannot order two transfers in flight. The second
+// operand is only read, so two buffers suffice (bias: one, loaded once).
 //
 //   add:   y = x + z            (residual add, position-embedding add)
 //   bias:  y = x + b            (b: one row of N, loaded once per cluster and broadcast)
@@ -40,9 +43,10 @@ typedef struct EltwiseInfo
     uint32_t        row_bytes;
     uint32_t        second_bytes;   /* bytes of the second operand per row */
     uint32_t        start_token;
-    uint32_t        L1_I;
-    uint32_t        L1_Z;
-    uint32_t        L1_Area;
+    uint32_t        num_local;      /* rows of this cluster: start_token + j * ARCH_NUM_CLUSTER */
+    uint32_t        L1_I[3];        /* row buffers, computed in place */
+    uint32_t        L1_Z[2];        /* second operand buffers (bias: L1_Z[0] only) */
+    uint32_t        L1_Area;        /* first free L1 address (scratch for the output check) */
     uint32_t        spatz_attached;
     uint32_t        spatz_sid;
 } EltwiseInfo;
@@ -70,9 +74,19 @@ EltwiseInfo EltwiseAnalyze(
 #endif
     FlexPosition pos    = get_pos(flex_get_cluster_id());
     info.start_token    = ((pos.x + pos.y) % ARCH_NUM_CLUSTER_X) * ARCH_NUM_CLUSTER_Y + pos.y;
-    info.L1_I           = local(0);
-    info.L1_Z           = info.L1_I + info.row_bytes;
-    info.L1_Area        = info.L1_Z + info.row_bytes;
+    info.num_local      = info.start_token < num_rows
+                          ? (num_rows - info.start_token - 1) / ARCH_NUM_CLUSTER + 1 : 0;
+    info.L1_I[0]        = local(0);
+    info.L1_I[1]        = info.L1_I[0] + info.row_bytes;
+    info.L1_I[2]        = info.L1_I[1] + info.row_bytes;
+    info.L1_Z[0]        = info.L1_I[2] + info.row_bytes;
+#if defined(ELT_OP_BIAS)
+    info.L1_Z[1]        = info.L1_Z[0];                     /* one bias row, shared by all rows */
+    info.L1_Area        = info.L1_Z[0] + info.row_bytes;
+#else
+    info.L1_Z[1]        = info.L1_Z[0] + info.second_bytes;
+    info.L1_Area        = info.L1_Z[1] + info.second_bytes;
+#endif
 
     /* static: a local initializer becomes a copy onto the stack (out-of-bound TCDM access, as in LayerNorm) */
     static const uint32_t check[ARCH_NUM_CORE_PER_CLUSTER] = ARCH_SPATZ_ATTACED_CHECK_LIST;
@@ -136,58 +150,78 @@ static inline void vector_lib_rope(uint32_t row_addr, uint32_t table_addr, uint3
 }
 #endif
 
+/* DM core: start loading local row j (and its second operand) into buffer slots j % 3 / j % 2 */
+static inline void elt_load_row(EltwiseInfo *info, uint32_t j)
+{
+    const uint32_t t   = info->start_token + j * ARCH_NUM_CLUSTER;
+    const uint32_t dst = info->L1_I[j % 3];
+#if defined(ELT_OP_PIXEL_SHUFFLE)
+    const uint32_t g     = ELT_GRID / ELT_PIX_SCALE;          /* output tokens per image side */
+    const uint32_t d     = ELT_N_SIZE / (ELT_PIX_SCALE * ELT_PIX_SCALE);
+    const uint32_t img   = t / (g * g), gr = (t % (g * g)) / g, gb = t % g;
+    const uint64_t src   = info->Input + ((uint64_t)img * ELT_GRID * ELT_GRID
+                           + (gr * ELT_PIX_SCALE) * ELT_GRID + gb * ELT_PIX_SCALE) * d * DATA_TYPE_BYTE;
+    const uint32_t chunk = ELT_PIX_SCALE * d * DATA_TYPE_BYTE;  /* scale consecutive patches */
+    flex_dma_async_2d(dst, src, chunk, chunk, ELT_GRID * d * DATA_TYPE_BYTE, ELT_PIX_SCALE);
+#else
+    flex_dma_async_1d(dst, info->Input + t * info->row_bytes, info->row_bytes);
+#endif
+#if defined(ELT_OP_ADD) || defined(ELT_OP_AXPY) || defined(ELT_OP_ROPE)
+    flex_dma_async_1d(info->L1_Z[j % 2], info->Second + t * info->second_bytes, info->second_bytes);
+#endif
+}
+
+/* DM core: start storing local row j from buffer slot j % 3 */
+static inline void elt_store_row(EltwiseInfo *info, uint32_t j)
+{
+    const uint32_t t = info->start_token + j * ARCH_NUM_CLUSTER;
+    flex_dma_async_1d(info->Output + t * info->row_bytes, info->L1_I[j % 3], info->row_bytes);
+}
+
 void EltwiseRun(EltwiseInfo *info)
 {
-#if defined(ELT_OP_BIAS)
-    /* the bias row is the same for every row: load it once */
+    const uint32_t n = info->num_local;     /* same on every core of a cluster: equal barrier counts */
+    if (n == 0) return;
+
+    /* prologue: row 0, and the bias row (the same for every row) */
     if (flex_is_dm_core()) {
-        flex_dma_async_1d(info->L1_Z, info->Second, info->row_bytes);
+#if defined(ELT_OP_BIAS)
+        flex_dma_async_1d(info->L1_Z[0], info->Second, info->row_bytes);
+#endif
+        elt_load_row(info, 0);
         flex_dma_async_wait_all();
     }
     flex_intra_cluster_sync();
-#endif
-    while (info->start_token < info->num_rows)
+
+    for (uint32_t j = 0; j < n; j++)
     {
+        /* DM: store j-1 and load j+1 while the Spatz cores compute j (three different row buffers) */
         if (flex_is_dm_core()) {
-#if defined(ELT_OP_PIXEL_SHUFFLE)
-            {
-                const uint32_t g     = ELT_GRID / ELT_PIX_SCALE;          /* output tokens per image side */
-                const uint32_t d     = ELT_N_SIZE / (ELT_PIX_SCALE * ELT_PIX_SCALE);
-                const uint32_t t     = info->start_token;
-                const uint32_t img   = t / (g * g), gr = (t % (g * g)) / g, gb = t % g;
-                const uint64_t src   = info->Input + ((uint64_t)img * ELT_GRID * ELT_GRID
-                                       + (gr * ELT_PIX_SCALE) * ELT_GRID + gb * ELT_PIX_SCALE) * d * DATA_TYPE_BYTE;
-                const uint32_t chunk = ELT_PIX_SCALE * d * DATA_TYPE_BYTE;  /* scale consecutive patches */
-                flex_dma_async_2d(info->L1_I, src, chunk, chunk, ELT_GRID * d * DATA_TYPE_BYTE, ELT_PIX_SCALE);
-            }
-#else
-            flex_dma_async_1d(info->L1_I, info->Input + info->start_token * info->row_bytes, info->row_bytes);
-#endif
-#if defined(ELT_OP_ADD) || defined(ELT_OP_AXPY) || defined(ELT_OP_ROPE)
-            flex_dma_async_1d(info->L1_Z, info->Second + info->start_token * info->second_bytes, info->second_bytes);
-#endif
-            flex_dma_async_wait_all();
+            if (j > 0)     elt_store_row(info, j - 1);
+            if (j + 1 < n) elt_load_row(info, j + 1);
         }
-        flex_intra_cluster_sync();
 
         if (info->spatz_attached) {
+            const uint32_t x = info->L1_I[j % 3];
 #if defined(ELT_OP_PIXEL_SHUFFLE)
-            /* data movement only */
+            (void)x;                /* data movement only */
 #elif defined(ELT_OP_ROPE)
-            vector_lib_rope(info->L1_I, info->L1_Z, info->spatz_sid, info->row_elems / ELT_HEAD_DIM);
+            vector_lib_rope(x, info->L1_Z[j % 2], info->spatz_sid, info->row_elems / ELT_HEAD_DIM);
 #else
             uint32_t slice = info->row_elems / ARCH_SPATZ_ATTACED_CORES;
             uint32_t off   = info->spatz_sid * slice * DATA_TYPE_BYTE;
-            vector_lib_binary(info->L1_I + off, info->L1_Z + off, slice);
+            vector_lib_binary(x + off, info->L1_Z[j % 2] + off, slice);
 #endif
         }
-        flex_intra_cluster_sync();
 
-        if (flex_is_dm_core()) {
-            flex_dma_async_1d(info->Output + info->start_token * info->row_bytes, info->L1_I, info->row_bytes);
-            flex_dma_async_wait_all();
-        }
-        info->start_token += ARCH_NUM_CLUSTER;
+        if (flex_is_dm_core()) flex_dma_async_wait_all();
+        flex_intra_cluster_sync();
+    }
+
+    /* epilogue: the last row; main's global barrier after EltwiseRun waits for it (timed) */
+    if (flex_is_dm_core()) {
+        elt_store_row(info, n - 1);
+        flex_dma_async_wait_all();
     }
 }
 
