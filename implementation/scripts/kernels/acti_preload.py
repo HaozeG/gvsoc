@@ -64,6 +64,8 @@ def acti_fp16_replay(algo, x):
     This is the golden the device output is compared against."""
     h = np.float16
     with np.errstate(all="ignore"):
+        if algo == "none":          # no activation: gate and / or bias only (upstream's "addi" residual add)
+            return x
         if algo == "relu":
             return np.maximum(x, h(0))
         if algo in ("sigmoid", "silu"):
@@ -90,6 +92,8 @@ def acti_reference(algo, x):
     """The true function in float64 (gelu: tanh form, gelu_pytorch_tanh)."""
     x = x.astype(np.float64)
     with np.errstate(all="ignore"):
+        if algo == "none":
+            return x
         if algo == "relu":
             return np.maximum(x, 0.0)
         if algo == "sigmoid":
