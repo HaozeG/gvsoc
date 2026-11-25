@@ -75,9 +75,30 @@ def gen_gemm_preload_numpy_arrays(gemm):
         for k in range(k0, min(k0 + gemm.k_tile, K)):
             acc += Xf[:, k:k + 1] * Wf[k:k + 1, :]   # fp32 product, then fp32 add, as in fp16_fma
         Z_golden = acc.astype(np.float16)
+    # Reshaped storage (GEMM_RESHA_X_FROM / Z_TO, as upstream's gemm_preload.py:82-94): the golden is computed on
+    # the logical X and Z above; X is stored the way its producer wrote it and Z the way its consumer reads it.
+    # TALL: the K (N) dimension cut into chunks stacked vertically, chunk = M * K / resha_x_from_m
+    # (M * N / resha_z_to_m); THIN: blocks of resha_*_m rows put side by side. With the chunk equal to the head
+    # dimension, TALL is the head-major layout (heads, rows, d) FlatAttention reads and writes.
+    if getattr(gemm, "resha_x_from_enable", 0):
+        X = reshape_stored(X, gemm.resha_x_from_m)
     Z_empty = np.zeros((M, N), dtype=np.float16)
+    if getattr(gemm, "resha_z_to_enable", 0):
+        Z_golden = reshape_stored(Z_golden, gemm.resha_z_to_m)
+        Z_empty = np.zeros(Z_golden.shape, dtype=np.float16)
     u16 = lambda a: np.ascontiguousarray(a).view(np.uint16)
     return u16(X), u16(W), u16(Z_empty), u16(Z_golden)
+
+
+def reshape_stored(A, rows):
+    """A (M x C) as stored with `rows` rows: TALL (rows > M) stacks the C / chunk column chunks vertically,
+    THIN (rows < M) puts the M / rows row blocks side by side (SummaGEMM.h address mapping)."""
+    M, C = A.shape
+    assert (M * C) % rows == 0 and rows != M, (A.shape, rows)
+    if rows > M:
+        chunk = M * C // rows
+        return np.concatenate(np.split(A, C // chunk, axis=1), axis=0)
+    return np.concatenate(np.split(A, M // rows, axis=0), axis=1)
 
 
 if __name__ == '__main__':

@@ -72,6 +72,10 @@ for _d in ("m", "n", "k"):
     assert 0 < getattr(gemm, f"{_d}_valid") <= getattr(gemm, f"{_d}_size"), f"{_d}_valid must be in (0, {_d}_size]"
 if not hasattr(gemm, "check_tol_ulp"):
     gemm.check_tol_ulp = 0  # golden replays the RedMulE model's arithmetic bit-exactly
+if getattr(gemm, "resha_z_to_enable", 0):
+    # Z is stored reshaped (head-major for attention), so the valid region is no longer an m_valid x n_valid
+    # block at row stride n_size: check the whole padded Z, whose padding must come out zero as well
+    gemm.m_valid, gemm.n_valid = gemm.m_size, gemm.n_size
 
 # Dealing with Input/Output matrix reshaping
 appendix = []
