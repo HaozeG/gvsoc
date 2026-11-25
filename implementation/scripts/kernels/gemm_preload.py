@@ -28,7 +28,7 @@ import importlib.util
 from tqdm import tqdm
 import preload as pld
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'utils'))
-from hbm_layout import HbmLayout  # shared placement rule and ELF64 writer (stage-1 spec §4.3)
+from hbm_layout import HbmLayout, OTHER  # shared placement rule and ELF64 writer (stage-1 spec §4.3)
 
 def import_module_from_path(module_path):
     """
@@ -116,12 +116,14 @@ if __name__ == '__main__':
 
     # Generate the preload
     X_np, W_np, Z_empty, Z_golden = gen_gemm_preload_numpy_arrays(gemm)
-    # HBM placement (stage-1 spec §4.3): input X and output Z west, weights W and golden south
-    L = HbmLayout(arch)
+    # HBM placement (stage-1 spec §4.3 item 3, upstream's plan): X (space A) west, W (space B) south, Z on
+    # the space of its tensor (default A: west; k/v projections set B); golden on the other edge
+    L = HbmLayout(arch, globals().get("HBM_PLACE"))
+    z = L.edge("Z_eaddr", "west")
     L.alloc("X_addr", X_np, "west")
-    L.alloc("Z_eaddr", Z_empty, "west")
+    L.alloc("Z_eaddr", Z_empty, z)
     L.alloc("W_addr", W_np, "south")
-    L.alloc("Z_gaddr", Z_golden, "south")
+    L.alloc("Z_gaddr", Z_golden, OTHER[z])
     L.write_elf(args.elf_path)
     L.write_header(args.header_path, '_GEMM_PRELOAD_H_')
     print(L.summary())

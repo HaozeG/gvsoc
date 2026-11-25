@@ -28,7 +28,7 @@ import importlib.util
 from tqdm import tqdm
 import preload as pld
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'utils'))
-from hbm_layout import HbmLayout  # shared placement rule and ELF64 writer (stage-1 spec §4.3)
+from hbm_layout import HbmLayout, OTHER  # shared placement rule and ELF64 writer (stage-1 spec §4.3)
 
 def import_module_from_path(module_path):
     """
@@ -188,13 +188,14 @@ if __name__ == '__main__':
     # Generate the preload
     I_np, G_np, B_np, O_empty, O_golden = gen_acti_preload_numpy_arrays(acti)
     # HBM placement (stage-1 spec §4.3): input west; gate, bias and output south; golden west
-    L = HbmLayout(arch)
+    L = HbmLayout(arch, globals().get("HBM_PLACE"))
     empty = np.zeros(0, dtype=np.uint16)
+    o = L.edge("O_eaddr", "west")
     L.alloc("I_addr", I_np, "west")
-    L.alloc("G_addr", G_np if acti.gate_enable else empty, "south")
+    L.alloc("G_addr", G_np if acti.gate_enable else empty, "west")
     L.alloc("B_addr", B_np if acti.bias_enable else empty, "south")
-    L.alloc("O_eaddr", O_empty, "south")
-    L.alloc("O_gaddr", O_golden, "west")
+    L.alloc("O_eaddr", O_empty, o)
+    L.alloc("O_gaddr", O_golden, OTHER[o])
     L.write_elf(args.elf_path)
     L.write_header(args.header_path, '_ACTI_PRELOAD_H_')
     print(L.summary())

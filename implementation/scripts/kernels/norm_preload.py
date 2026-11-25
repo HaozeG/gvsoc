@@ -28,7 +28,7 @@ import importlib.util
 from tqdm import tqdm
 import preload as pld
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'utils'))
-from hbm_layout import HbmLayout  # shared placement rule and ELF64 writer (stage-1 spec §4.3)
+from hbm_layout import HbmLayout, OTHER  # shared placement rule and ELF64 writer (stage-1 spec §4.3)
 
 def import_module_from_path(module_path):
     """
@@ -103,10 +103,11 @@ if __name__ == '__main__':
     # Generate the preload
     I_np, O_empty, O_golden = gen_rmsnorm_preload_numpy_arrays(norm)
     # HBM placement (stage-1 spec §4.3): input west; output south; golden west
-    L = HbmLayout(arch)
-    L.alloc("I_addr", I_np, "west")
-    L.alloc("O_eaddr", O_empty, "south")
-    L.alloc("O_gaddr", O_golden, "west")
+    L = HbmLayout(arch, globals().get("HBM_PLACE"))
+    o = L.edge("O_eaddr", "west")
+    L.alloc("I_addr", I_np, "south")
+    L.alloc("O_eaddr", O_empty, o)
+    L.alloc("O_gaddr", O_golden, OTHER[o])
     L.write_elf(args.elf_path)
     L.write_header(args.header_path, '_NORM_PRELOAD_H_')
     print(L.summary())

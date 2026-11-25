@@ -11,7 +11,7 @@ import importlib.util
 import numpy as np
 import preload as pld
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'utils'))
-from hbm_layout import HbmLayout  # shared placement rule and ELF64 writer (stage-1 spec §4.3)
+from hbm_layout import HbmLayout, OTHER  # shared placement rule and ELF64 writer (stage-1 spec §4.3)
 
 H = np.float16
 F = np.float64
@@ -107,11 +107,12 @@ if __name__ == '__main__':
     golden = elt_fp16_replay(elt, x, z)
     u16 = lambda a: a.view(np.uint16)
     # HBM placement (stage-1 spec §4.3): input west; second operand Z and output south; golden west
-    L = HbmLayout(arch)
+    L = HbmLayout(arch, globals().get("HBM_PLACE"))
+    o = L.edge("O_eaddr", "west")
     L.alloc("I_addr", u16(x), "west")
     L.alloc("Z_addr", u16(z) if z is not None else np.zeros(0, dtype=np.uint16), "south")
-    L.alloc("O_eaddr", np.zeros(golden.shape, dtype=np.uint16), "south")
-    L.alloc("O_gaddr", u16(golden), "west")
+    L.alloc("O_eaddr", np.zeros(golden.shape, dtype=np.uint16), o)
+    L.alloc("O_gaddr", u16(golden), OTHER[o])
     L.write_elf(args.elf_path)
     L.write_header(args.header_path, '_ELT_PRELOAD_H_')
     print(L.summary())

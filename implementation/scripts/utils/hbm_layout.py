@@ -19,7 +19,9 @@ import struct
 import numpy as np
 
 EDGES = ("west", "north", "east", "south")
-ALIGN = 64
+# 64 KiB per tensor, as upstream's deployment plan aligns tensors (soft_hier_je normal_llm_plan.py align_addr)
+ALIGN = 0x10000
+OTHER = {"west": "south", "south": "west", "north": "east", "east": "north"}
 
 
 def edge_base(arch, edge):
@@ -38,14 +40,25 @@ class HbmLayout:
 
     alloc(name, array, edge) returns the address. All arrays stay inside the first
     hbm_node_addr_space bytes of the edge (the first controller window).
+
+    place: {array name: edge} overriding the preload's default edge. A kernel config file sets it as the
+    module-level HBM_PLACE (not a config field, so it never reaches the kernel header); the stage-1
+    placement follows upstream's deployment plan (stage1-spec §4.3 item 3), where the edge of a tensor
+    depends on the operator, so the run drivers set it per run.
     """
 
-    def __init__(self, arch):
+    def __init__(self, arch, place=None):
         self.arch = arch
+        self.place = dict(place or {})
         self.next = {e: edge_base(arch, e) for e in EDGES}
         self.entries = []  # (name, edge, addr, array)
 
+    def edge(self, name, default):
+        """Edge of array `name`: the override if given, else the preload's default."""
+        return self.place.get(name, default)
+
     def alloc(self, name, array, edge):
+        edge = self.edge(name, edge)
         assert edge in EDGES, edge
         assert edge_channels(self.arch, edge) > 0, f"{name}: edge {edge} has no HBM channels"
         addr = (self.next[edge] + ALIGN - 1) & ~(ALIGN - 1)
@@ -60,6 +73,8 @@ class HbmLayout:
         return next(a for n, _, a, _ in self.entries if n == name)
 
     def write_elf(self, path):
+        unused = set(self.place) - {n for n, *_ in self.entries}
+        assert not unused, f"HBM_PLACE names arrays this preload does not allocate: {sorted(unused)}"
         write_preload_elf64(path, [a for *_, a in self.entries], [a for _, _, a, _ in self.entries])
 
     def write_header(self, path, guard):

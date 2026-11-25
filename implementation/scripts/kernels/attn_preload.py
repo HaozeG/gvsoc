@@ -28,7 +28,7 @@ import importlib.util
 from tqdm import tqdm
 import preload as pld
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'utils'))
-from hbm_layout import HbmLayout  # shared placement rule and ELF64 writer (stage-1 spec §4.3)
+from hbm_layout import HbmLayout, OTHER  # shared placement rule and ELF64 writer (stage-1 spec §4.3)
 
 def import_module_from_path(module_path):
     """
@@ -112,12 +112,13 @@ if __name__ == '__main__':
     #generate numpy array
     Q_np, K_np, V_np, O_empty, O_golden = gen_attention_preload_numpy_arrays(batch_size, effective_head, head_dimemsion, q_sequence_length, kv_sequence_length, dtype)
     # HBM placement (stage-1 spec §4.3): Q and output O west, K, V and golden south
-    L = HbmLayout(arch)
+    L = HbmLayout(arch, globals().get("HBM_PLACE"))
+    o = L.edge("O_eaddr", "west")
     L.alloc("Q_addr", Q_np, "west")
-    L.alloc("O_eaddr", O_empty, "west")
+    L.alloc("O_eaddr", O_empty, o)
     L.alloc("K_addr", K_np, "south")
     L.alloc("V_addr", V_np, "south")
-    L.alloc("O_gaddr", O_golden, "south")
+    L.alloc("O_gaddr", O_golden, OTHER[o])
     L.write_elf(args.elf_path)
     L.write_header(args.header_path, '_ATTN_PRELOAD_H_')
     print(L.summary())
