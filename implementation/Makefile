@@ -17,7 +17,7 @@ pfto:
 	@echo "Compiling SoftHier HW & SW for attention ..."
 	make -C ${SH_DIR} pfto
 
-kernel-clean: attn-clean gemm-clean norm-clean lnorm-clean acti-clean elt-clean
+kernel-clean: attn-clean gemm-clean norm-clean lnorm-clean acti-clean elt-clean rope-clean
 clean: kernel-clean
 
 #####################
@@ -287,3 +287,44 @@ acti-run%: acti-pre
 acti-clean:
 	@echo "clean up intermidiate files generated for Activation ..."
 	rm -f ${CUR_DIR}/sw/Activation/include/acti.h ${CUR_DIR}/sw/Activation/preload.elf ${CUR_DIR}/sw/Activation/preload.dump ${CUR_DIR}/sw/Activation/include/preload.h ${SH_DIR}/dump_*
+
+###################
+
+ROPE_FILE ?= ${CUR_DIR}/config/kernels/rope.py
+ifdef rope
+	ROPE_FILE = $(realpath $(rope))
+endif
+
+rope-cfg:
+	@echo "Generating configuration files for RoPE ..."
+	python3 ${CUR_DIR}/scripts/kernels/rope_config.py ${ROPE_FILE} ${CUR_DIR}/sw/RoPE/include/rope.h
+
+rope-pld:
+	@echo "Generating preload files for RoPE ..."
+	python3 ${CUR_DIR}/scripts/kernels/rope_preload.py \
+			${CUR_DIR}/sw/RoPE/preload.elf \
+			${CUR_DIR}/sw/RoPE/include/preload.h \
+			${ARCH_FILE} \
+			${ROPE_FILE}
+
+rope-hs:
+	@echo "Compiling SoftHier HW & SW for RoPE ..."
+	cfg=${ARCH_FILE} app=${CUR_DIR}/sw/RoPE make -C ${SH_DIR} hs
+
+rope-sw:
+	@echo "Compiling SoftHier HW & SW for RoPE ..."
+	cfg=${ARCH_FILE} app=${CUR_DIR}/sw/RoPE make -C ${SH_DIR} sw
+
+rope-pre: rope-clean rope-cfg rope-pld rope-hs
+
+rope-run: rope-pre
+	@echo "SoftHier simulation for RoPE ..."
+	pld=${CUR_DIR}/sw/RoPE/preload.elf make -C ${SH_DIR} run
+
+rope-run%: rope-pre
+	@echo "SoftHier simulation for RoPE ..."
+	pld=${CUR_DIR}/sw/RoPE/preload.elf make -C ${SH_DIR} run$*
+
+rope-clean:
+	@echo "clean up intermidiate files generated for RoPE ..."
+	rm -f ${CUR_DIR}/sw/RoPE/include/rope.h ${CUR_DIR}/sw/RoPE/preload.elf ${CUR_DIR}/sw/RoPE/preload.dump ${CUR_DIR}/sw/RoPE/include/preload.h ${SH_DIR}/dump_*
