@@ -31,6 +31,7 @@
 
 #include "flex_runtime.h"
 #include "elt.h"
+#include "../../common/region.h"
 
 #if defined(ELT_PIPELINE) && !defined(ELT_OP_PIXEL_SHUFFLE)
 /* ------------------------------------------------------------ pipelined schedule */
@@ -53,7 +54,7 @@ typedef struct EltwiseInfo
     uint32_t        row_bytes;
     uint32_t        second_bytes;   /* bytes of the second operand per row */
     uint32_t        start_token;
-    uint32_t        num_local;      /* rows of this cluster: start_token + j * ARCH_NUM_CLUSTER */
+    uint32_t        num_local;      /* rows of this cluster: start_token + j * REGION_NUM_CLUSTER */
     uint32_t        L1_I[3];        /* row buffers, computed in place */
     uint32_t        L1_Z[2];        /* second operand buffers (bias: L1_Z[0] only) */
     uint32_t        L1_Area;        /* first free L1 address (scratch for the output check) */
@@ -82,10 +83,11 @@ EltwiseInfo EltwiseAnalyze(
 #else
     info.second_bytes   = info.row_bytes;
 #endif
-    FlexPosition pos    = get_pos(flex_get_cluster_id());
-    info.start_token    = ((pos.x + pos.y) % ARCH_NUM_CLUSTER_X) * ARCH_NUM_CLUSTER_Y + pos.y;
+    //row rank over the region R (sw/common/region.h; default the whole chip); outside R: no rows
+    uint32_t rank       = region_row_rank();
+    info.start_token    = REGION_ROW_START(rank, 1, num_rows);
     info.num_local      = info.start_token < num_rows
-                          ? (num_rows - info.start_token - 1) / ARCH_NUM_CLUSTER + 1 : 0;
+                          ? (num_rows - info.start_token - 1) / REGION_NUM_CLUSTER + 1 : 0;
     info.L1_I[0]        = local(0);
     info.L1_I[1]        = info.L1_I[0] + info.row_bytes;
     info.L1_I[2]        = info.L1_I[1] + info.row_bytes;
@@ -163,7 +165,7 @@ static inline void vector_lib_rope(uint32_t row_addr, uint32_t table_addr, uint3
 /* DM core: start loading local row j (and its second operand) into buffer slots j % 3 / j % 2 */
 static inline void elt_load_row(EltwiseInfo *info, uint32_t j)
 {
-    const uint32_t t   = info->start_token + j * ARCH_NUM_CLUSTER;
+    const uint32_t t   = info->start_token + j * REGION_NUM_CLUSTER;
     const uint32_t dst = info->L1_I[j % 3];
 #if defined(ELT_OP_PIXEL_SHUFFLE)
     const uint32_t g     = ELT_GRID / ELT_PIX_SCALE;          /* output tokens per image side */
@@ -184,7 +186,7 @@ static inline void elt_load_row(EltwiseInfo *info, uint32_t j)
 /* DM core: start storing local row j from buffer slot j % 3 */
 static inline void elt_store_row(EltwiseInfo *info, uint32_t j)
 {
-    const uint32_t t = info->start_token + j * ARCH_NUM_CLUSTER;
+    const uint32_t t = info->start_token + j * REGION_NUM_CLUSTER;
     flex_dma_async_1d(info->Output + t * info->row_bytes, info->L1_I[j % 3], info->row_bytes);
 }
 
@@ -200,7 +202,7 @@ void EltwiseRun(EltwiseInfo *info)
         for (uint32_t j = 0; j < n; j++) {
             elt_load_row(info, j);
             flex_dma_async_wait_all();
-            flex_dma_async_1d(info->Output + (info->start_token + j * ARCH_NUM_CLUSTER) * info->row_bytes,
+            flex_dma_async_1d(info->Output + (info->start_token + j * REGION_NUM_CLUSTER) * info->row_bytes,
                               info->L1_I[j % 3], info->row_bytes);
             flex_dma_async_wait_all();
         }
@@ -299,8 +301,9 @@ EltwiseInfo EltwiseAnalyze(
 #else
     info.second_bytes   = info.row_bytes;
 #endif
-    FlexPosition pos    = get_pos(flex_get_cluster_id());
-    info.start_token    = ((pos.x + pos.y) % ARCH_NUM_CLUSTER_X) * ARCH_NUM_CLUSTER_Y + pos.y;
+    //row rank over the region R (sw/common/region.h; default the whole chip); outside R: no rows
+    uint32_t rank       = region_row_rank();
+    info.start_token    = REGION_ROW_START(rank, 1, num_rows);
     info.L1_I           = local(0);
     info.L1_Z           = info.L1_I + info.row_bytes;
     info.L1_Area        = info.L1_Z + info.row_bytes;
@@ -418,7 +421,7 @@ void EltwiseRun(EltwiseInfo *info)
             flex_dma_async_1d(info->Output + info->start_token * info->row_bytes, info->L1_I, info->row_bytes);
             flex_dma_async_wait_all();
         }
-        info->start_token += ARCH_NUM_CLUSTER;
+        info->start_token += REGION_NUM_CLUSTER;
     }
 }
 #endif /* ELT_PIPELINE */

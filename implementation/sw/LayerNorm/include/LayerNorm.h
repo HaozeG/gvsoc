@@ -33,6 +33,7 @@
 #include "flex_dma_pattern.h"
 #include "flex_libfp16.h"
 #include "lnorm.h"
+#include "../../common/region.h"
 
 typedef struct LayerNormInfo
 {
@@ -73,9 +74,9 @@ LayerNormInfo LayerNormAnalyze(
     info.token_embedded_length  = token_embedded_length;
     info.block_tokens           = ARCH_SPATZ_ATTACED_CORES;
     info.row_bytes              = DATA_TYPE_BYTE * token_embedded_length;
-    FlexPosition pos            = get_pos(flex_get_cluster_id());
-    uint32_t cluster_rank       = ((pos.x + pos.y) % ARCH_NUM_CLUSTER_X) * ARCH_NUM_CLUSTER_Y + pos.y;
-    info.first_token            = cluster_rank * info.block_tokens;
+    //block rank over the region R (sw/common/region.h; default the whole chip); outside R: no blocks
+    uint32_t cluster_rank       = region_row_rank();
+    info.first_token            = REGION_ROW_START(cluster_rank, info.block_tokens, num_total_token);
     info.L1_G                   = local(0);
     info.L1_B                   = info.L1_G + info.row_bytes;
     info.L1_I                   = info.L1_B + info.row_bytes;
@@ -148,7 +149,7 @@ void LayerNormRun(LayerNormInfo * info)
     }
     flex_intra_cluster_sync();
 
-    uint32_t stride = ARCH_NUM_CLUSTER * info->block_tokens;
+    uint32_t stride = REGION_NUM_CLUSTER * info->block_tokens;
     for (uint32_t t = info->first_token; t < info->num_total_token; t += stride)
     {
         uint32_t rows = info->num_total_token - t;

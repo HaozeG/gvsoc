@@ -20,6 +20,7 @@
 #include "flex_dma_pattern.h"
 #include "flex_libfp16.h"
 #include "rope.h"
+#include "../../common/region.h"
 
 typedef struct RoPEInfo
 {
@@ -63,8 +64,9 @@ RoPEInfo RoPEAnaylze(
     info.position_address       = position_address;
     info.token_embedded_length  = token_embedded_length;
     info.num_total_token        = num_total_token;
-    FlexPosition pos            = get_pos(flex_get_cluster_id());
-    info.start_token            = ((pos.x + pos.y) % ARCH_NUM_CLUSTER_X) * ARCH_NUM_CLUSTER_Y + pos.y;
+    //row rank over the region R (sw/common/region.h; default the whole chip); outside R: no rows
+    uint32_t rank               = region_row_rank();
+    info.start_token            = REGION_ROW_START(rank, 1, num_total_token);
     info.L1_I_size              = DATA_TYPE_BYTE * token_embedded_length;
     info.L1_CS_size             = DATA_TYPE_BYTE * (token_embedded_length / 2);
     info.L1_I                   = local(0);
@@ -164,7 +166,7 @@ void RoPERun(RoPEInfo *info)
 #endif
             flex_dma_async_wait_all();
         }
-        info->start_token += ARCH_NUM_CLUSTER;
+        info->start_token += REGION_NUM_CLUSTER;
     }
 }
 

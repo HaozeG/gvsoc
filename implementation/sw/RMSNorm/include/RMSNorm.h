@@ -9,6 +9,7 @@
 #include "flex_libfp8.h"
 #include "flex_libfp16.h"
 #include "norm.h"
+#include "../../common/region.h"
 
 typedef struct RMSNormInfo
 {
@@ -37,8 +38,9 @@ RMSNormInfo Dsv3RMSNormAnaylze(
     info.Output                 = output_address;
     info.token_embedded_length  = token_embedded_length;
     info.num_total_token        = num_total_token;
-    FlexPosition pos            = get_pos(flex_get_cluster_id());
-    info.start_token            = ((pos.x + pos.y) % ARCH_NUM_CLUSTER_X) * ARCH_NUM_CLUSTER_Y + pos.y;
+    //row rank over the region R (sw/common/region.h; default the whole chip); outside R: no rows
+    uint32_t rank               = region_row_rank();
+    info.start_token            = REGION_ROW_START(rank, 1, num_total_token);
     info.L1_I                   = local(0);
     info.L1_D                   = info.L1_I + DATA_TYPE_BYTE * info.token_embedded_length;
     info.L1_Area                = info.L1_D + DATA_TYPE_BYTE;
@@ -113,7 +115,7 @@ void Dsv3RMSNormRun(RMSNormInfo * info)
         }
 
         //Update counter
-        info->start_token += ARCH_NUM_CLUSTER;
+        info->start_token += REGION_NUM_CLUSTER;
     }
 }
 
