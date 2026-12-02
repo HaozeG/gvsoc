@@ -90,38 +90,42 @@ static inline uint32_t region_row_rank(void)
 // aligned R sit on the same aligned blocks as on the whole chip), then group ids numbered row-major over R
 // (grid_x_num = Rx / gx, grid_y_num = Ry / gy, id from the region-relative position). Clusters outside R get
 // this_grid_id = 0xFFFFFFFF and *in_region = 0. A group larger than R gives valid_grid = 0.
-// At the default region this is grid_sync_group_init() itself (same ids; a macro, so the compiler writes the
-// result in place as before and the generated code stays the same).
+// region_group_init(dst, gx, gy, &in_region) assigns the grid to dst (a GridSyncGroupInfo lvalue) and fixes it in
+// place. No struct is returned or copied: a struct copy compiles into a vector (Spatz) copy on the stack, which
+// Spatz cannot reach (the simulator crashes; see the LayerNorm / Eltwise notes on static initializers).
+// At the default region this is `dst = grid_sync_group_init(gx, gy)` itself (same ids, same code).
 #if REGION_IS_CHIP
-#define region_group_init(grid_x_dim, grid_y_dim, in_region) \
-    (*(in_region) = 1, grid_sync_group_init((grid_x_dim), (grid_y_dim)))
+#define region_group_init(dst, grid_x_dim, grid_y_dim, in_region) \
+    ((dst) = grid_sync_group_init((grid_x_dim), (grid_y_dim)), *(in_region) = 1)
 #else
-static inline GridSyncGroupInfo region_group_init(uint32_t grid_x_dim, uint32_t grid_y_dim, uint32_t * in_region)
+#define region_group_init(dst, grid_x_dim, grid_y_dim, in_region) \
+    ((dst) = grid_sync_group_init((grid_x_dim), (grid_y_dim)), region_group_fix(&(dst), (in_region)))
+static inline void region_group_fix(GridSyncGroupInfo * info, uint32_t * in_region)
 {
-    GridSyncGroupInfo info = grid_sync_group_init(grid_x_dim, grid_y_dim);
+    uint32_t grid_x_dim = info->grid_x_dim;
+    uint32_t grid_y_dim = info->grid_y_dim;
     FlexPosition pos = get_pos(flex_get_cluster_id());
     *in_region = region_contains(pos);
-    if (info.valid_grid == 0) return info;
+    if (info->valid_grid == 0) return;
     if (grid_x_dim > REGION_RX || grid_y_dim > REGION_RY)
     {
-        info.valid_grid = 0;
+        info->valid_grid = 0;
         *in_region = 0;
-        return info;
+        return;
     }
-    info.grid_x_num = REGION_RX / grid_x_dim;
-    info.grid_y_num = REGION_RY / grid_y_dim;
+    info->grid_x_num = REGION_RX / grid_x_dim;
+    info->grid_y_num = REGION_RY / grid_y_dim;
     if (*in_region)
     {
         FlexPosition rel = region_rel_pos(pos);
-        info.this_grid_id_x = rel.x / grid_x_dim;
-        info.this_grid_id_y = rel.y / grid_y_dim;
-        info.this_grid_id   = info.grid_x_num * info.this_grid_id_y + info.this_grid_id_x;
+        info->this_grid_id_x = rel.x / grid_x_dim;
+        info->this_grid_id_y = rel.y / grid_y_dim;
+        info->this_grid_id   = info->grid_x_num * info->this_grid_id_y + info->this_grid_id_x;
     } else {
-        info.this_grid_id_x = 0xFFFFFFFF;
-        info.this_grid_id_y = 0xFFFFFFFF;
-        info.this_grid_id   = 0xFFFFFFFF;
+        info->this_grid_id_x = 0xFFFFFFFF;
+        info->this_grid_id_y = 0xFFFFFFFF;
+        info->this_grid_id   = 0xFFFFFFFF;
     }
-    return info;
 }
 #endif
 

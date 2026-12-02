@@ -207,7 +207,7 @@ FlatAttentionInfo flat_attention_analyze(
 
     //initialize group: groups numbered row-major over the region R (sw/common/region.h; default the whole chip)
     uint32_t in_region;
-    info.group                  = region_group_init(flatten_scale_x,flatten_scale_y,&in_region);
+    region_group_init(info.group, flatten_scale_x, flatten_scale_y, &in_region);
 
     //Cluster information (region-relative position)
     FlexPosition pos            = get_pos(flex_get_cluster_id());

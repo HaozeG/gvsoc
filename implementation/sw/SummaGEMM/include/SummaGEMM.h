@@ -143,7 +143,7 @@ SummaGEMMInfo SummaGEMMAnaylze(
     info.cluster_pos            = pos;
     info.cluster_global_id      = flex_get_cluster_id();
     uint32_t in_region;
-    info.group                  = region_group_init(info.summa_group_x,info.summa_group_y,&in_region);
+    region_group_init(info.group, info.summa_group_x, info.summa_group_y, &in_region);
     FlexPosition rel            = region_rel_pos(pos);
     info.cluster_in_group_id_x  = rel.x % info.group.grid_x_dim;
     info.cluster_in_group_id_y  = rel.y % info.group.grid_y_dim;
