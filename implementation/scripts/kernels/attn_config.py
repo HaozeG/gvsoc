@@ -65,4 +65,8 @@ for module_path in [input_file]:
 
 # Generate the C header file
 attn = FlatAttetion()
-kc.generate_config_C_header("ATTN", attn, C_header_file, attn.dtype, 1)
+# Region of the mesh (REGION_* defines, sw/common/region.h); none set: the whole chip, header unchanged
+region_lines, region = kc.region_appendix(attn)
+for side, scale in (("region_rx", attn.flatten_scale_x), ("region_ry", attn.flatten_scale_y)):
+    assert side not in region or region[side] % scale == 0, f"flatten scale {scale} must divide {side} {region[side]}"
+kc.generate_config_C_header("ATTN", attn, C_header_file, attn.dtype, 1, appendix=region_lines)

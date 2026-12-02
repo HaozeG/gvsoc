@@ -36,6 +36,7 @@ if lnorm.dtype != 'fp16':
 
 # The generic generator casts every number to uint64_t, which would turn eps
 # into 0; write eps as a float literal instead.
+region_lines, _ = kc.region_appendix(lnorm)  # REGION_* defines (sw/common/region.h); none set: whole chip
 fields = {k: v for k, v in vars(lnorm).items() if k != 'eps'}
 kc.generate_config_C_header("LNORM", types.SimpleNamespace(**fields), args.output_file, lnorm.dtype, 1,
-                            appendix=[f'#define LNORM_EPS_F ({float(lnorm.eps)!r}f)'])
+                            appendix=[f'#define LNORM_EPS_F ({float(lnorm.eps)!r}f)'] + region_lines)

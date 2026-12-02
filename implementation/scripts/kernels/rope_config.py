@@ -17,4 +17,5 @@ rope = mod.RoPE()
 head = rope.view_n if rope.view_enable else rope.n_size
 assert rope.n_size % head == 0 and head % 2 == 0, "token = whole heads of even length"
 assert rope.n_size % (2 * 4) == 0, "each of the 4 Spatz cores takes whole pairs"   # H1: 4 Spatz cores
-kc.generate_config_C_header("ROPE", rope, args.output_file, rope.dtype, 1)
+region_lines, _ = kc.region_appendix(rope)  # REGION_* defines (sw/common/region.h); none set: whole chip
+kc.generate_config_C_header("ROPE", rope, args.output_file, rope.dtype, 1, appendix=region_lines)

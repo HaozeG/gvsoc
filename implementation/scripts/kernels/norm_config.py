@@ -65,4 +65,5 @@ for module_path in [input_file]:
 
 # Generate the C header file
 norm = RMSNorm()
-kc.generate_config_C_header("NORM", norm, C_header_file, norm.dtype, 1)
+region_lines, _ = kc.region_appendix(norm)  # REGION_* defines (sw/common/region.h); none set: whole chip
+kc.generate_config_C_header("NORM", norm, C_header_file, norm.dtype, 1, appendix=region_lines)

@@ -79,6 +79,21 @@ if getattr(gemm, "resha_z_to_enable", 0):
 
 # Dealing with Input/Output matrix reshaping
 appendix = []
+# Region of the mesh (REGION_* defines, sw/common/region.h); none set: the whole chip, header unchanged
+region_lines, region = kc.region_appendix(gemm)
+appendix += region_lines
+if "region_rx" in region or "region_ry" in region:
+    rx, ry = region.get("region_rx"), region.get("region_ry")
+    gx, gy = gemm.summa_scale_x, gemm.summa_scale_y
+    assert rx is None or rx % gx == 0, f"group x {gx} must divide region_rx {rx}"
+    assert ry is None or ry % gy == 0, f"group y {gy} must divide region_ry {ry}"
+    if rx is not None and ry is not None:
+        assert gemm.summa_group_number <= (rx // gx) * (ry // gy), \
+            f"{gemm.summa_group_number} groups of {gx}x{gy} do not fit region {rx}x{ry}"
+if gemm.summa_group_reduce:
+    # the splitK reduction masks select the active groups as one aligned block (region.h)
+    g = gemm.summa_group_number
+    assert g >= 1 and g & (g - 1) == 0, f"group reduction needs a power-of-two group number, got {g}"
 # Optional absolute tolerance (structural check) for runs whose summation order differs from the golden's
 # replay, e.g. splitK (group partial sums added by the NoC reduction): an element is bad when |out - golden|
 # exceeds it, whatever its ULP distance. Emitted only when set, so other runs build exactly as before.

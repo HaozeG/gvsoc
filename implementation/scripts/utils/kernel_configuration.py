@@ -76,3 +76,31 @@ def generate_config_C_header(header_prefix, config, C_header_file, dtype, numeri
         file.write(f'\n#endif // _{header_prefix.upper()}_CONFIG_H_\n')
     # print(f'Header file "{C_header_file}" generated successfully.')
     pass
+
+
+REGION_FIELDS = ("region_x0", "region_y0", "region_rx", "region_ry")
+
+
+def region_appendix(config):
+    """Remove the region fields from a kernel configuration object and return the header lines for them.
+
+    Region R = (region_x0, region_y0, region_rx, region_ry) of the cluster mesh the kernel runs on (see
+    sw/common/region.h, REGION.md). Each field that is set (not None) becomes `#define REGION_X0 <v>` etc.; a
+    missing or None field is not written and sw/common/region.h falls back to the whole chip on that axis
+    (origin 0, side ARCH_NUM_CLUSTER_X / _Y), so configurations without region fields give the same header as
+    before. The fields are removed from the object so the generic writer does not emit them as uint64_t
+    <PREFIX>_REGION_* (which would also make the row arithmetic 64-bit). Returns (lines, region) where region
+    is a dict of the set fields. The chip bounds are checked in region.h (the arch is not known here).
+    """
+    attrs = vars(config)
+    region = {f: attrs.pop(f) for f in REGION_FIELDS if f in attrs}
+    region = {f: v for f, v in region.items() if v is not None}
+    for f, v in region.items():
+        assert isinstance(v, int) and v >= 0, f"{f} must be a non-negative int, got {v!r}"
+    for side, origin in (("region_rx", "region_x0"), ("region_ry", "region_y0")):
+        if side in region:
+            n = region[side]
+            assert n >= 1 and n & (n - 1) == 0, f"{side} must be a power of two, got {n}"
+            assert region.get(origin, 0) % n == 0, f"{origin} must be a multiple of {side} (aligned multicast masks)"
+    lines = [f"#define {f.upper()} {region[f]}" for f in REGION_FIELDS if f in region]
+    return lines, region

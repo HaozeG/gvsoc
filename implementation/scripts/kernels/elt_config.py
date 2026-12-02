@@ -46,4 +46,5 @@ else:
 alpha_h = int(np.array(elt.alpha, dtype=np.float16).view(np.uint16))
 del elt.alpha
 elt.alpha_h = alpha_h
-kc.generate_config_C_header("ELT", elt, args.output_file, elt.dtype, 1)
+region_lines, _ = kc.region_appendix(elt)  # REGION_* defines (sw/common/region.h); none set: whole chip
+kc.generate_config_C_header("ELT", elt, args.output_file, elt.dtype, 1, appendix=region_lines)
