@@ -22,6 +22,7 @@
 #include "flex_libfp8.h"
 #include "flex_dump.h"
 #include "attn.h"
+#include "../../common/region.h"
 
 inline fp16 asm_fp16_sqrt_fp32(float fa) {
     float fb;
@@ -33,6 +34,11 @@ inline fp16 asm_fp16_sqrt_fp32(float fa) {
     return float_to_fp16(fb);
 }
 
+
+// Head coverage (see flat_attention_analyze): B*H heads over G = (Rx / sx) * (Ry / sy) groups of the region
+#define ATTN_TOTAL_HEADS    (ATTN_BATCH_SIZE * ATTN_NUM_HEAD_GROUP)
+#define ATTN_REGION_GROUPS  ((REGION_RX / ATTN_FLATTEN_SCALE_X) * (REGION_RY / ATTN_FLATTEN_SCALE_Y))
+#define ATTN_HEADS_UNEVEN   (ATTN_REGION_GROUPS > 0 && ATTN_TOTAL_HEADS > ATTN_REGION_GROUPS && (ATTN_TOTAL_HEADS % (ATTN_REGION_GROUPS > 0 ? ATTN_REGION_GROUPS : 1)) != 0)
 
 typedef struct FlatAttentionInfo
 {
@@ -199,18 +205,20 @@ FlatAttentionInfo flat_attention_analyze(
     info.flatten_slice_x        = flatten_slice_x;
     info.flatten_slice_y        = flatten_slice_y;
 
-    //initialize group
-    info.group                  = grid_sync_group_init(flatten_scale_x,flatten_scale_y);
+    //initialize group: groups numbered row-major over the region R (sw/common/region.h; default the whole chip)
+    uint32_t in_region;
+    info.group                  = region_group_init(flatten_scale_x,flatten_scale_y,&in_region);
 
-    //Cluster information
+    //Cluster information (region-relative position)
     FlexPosition pos            = get_pos(flex_get_cluster_id());
+    FlexPosition rel            = region_rel_pos(pos);
     info.cluster_global_id      = flex_get_cluster_id();
     info.cluster_pos            = pos;
-    info.cluster_in_group_id_x  = pos.x % info.group.grid_x_dim;
-    info.cluster_in_group_id_y  = pos.y % info.group.grid_y_dim;
+    info.cluster_in_group_id_x  = rel.x % info.group.grid_x_dim;
+    info.cluster_in_group_id_y  = rel.y % info.group.grid_y_dim;
     info.cluster_in_group_id    = info.cluster_in_group_id_x + info.group.this_grid_cluster_num_x * info.cluster_in_group_id_y;
-    info.cluster_for_rowwise    = ((info.cluster_in_group_id_x % info.group.grid_y_dim) == (info.cluster_in_group_id_y % info.group.grid_x_dim) && (info.cluster_in_group_id_x == (pos.y % info.group.grid_x_dim)))? 1 : 0;
-    info.cluster_for_colwise    = ((info.cluster_in_group_id_x % info.group.grid_y_dim) == (info.cluster_in_group_id_y % info.group.grid_x_dim) && (info.cluster_in_group_id_y == (pos.x % info.group.grid_y_dim)))? 1 : 0;
+    info.cluster_for_rowwise    = ((info.cluster_in_group_id_x % info.group.grid_y_dim) == (info.cluster_in_group_id_y % info.group.grid_x_dim) && (info.cluster_in_group_id_x == (rel.y % info.group.grid_x_dim)))? 1 : 0;
+    info.cluster_for_colwise    = ((info.cluster_in_group_id_x % info.group.grid_y_dim) == (info.cluster_in_group_id_y % info.group.grid_x_dim) && (info.cluster_in_group_id_y == (rel.x % info.group.grid_y_dim)))? 1 : 0;
 
     //Spatz information
     info.spatz_num              = ARCH_SPATZ_ATTACED_CORES;
@@ -300,14 +308,30 @@ FlatAttentionInfo flat_attention_analyze(
     info.DB_L1SP_mr             = info.DB_L1_mr + info.spatz_sid * (info.L1_m_size / ARCH_SPATZ_ATTACED_CORES);
     info.DB_L1SP_lr             = info.DB_L1_lr + info.spatz_sid * (info.L1_l_size / ARCH_SPATZ_ATTACED_CORES);
 
-    //Workload information
-    info.work_group_enable      = 1;
-    info.work_group_head_num    = (info.batch_size * info.head_num) / (info.group.grid_x_num * info.group.grid_y_num);
-    if (info.work_group_head_num == 0){
-        info.work_group_enable  = (info.group.this_grid_id < (info.batch_size * info.head_num))? 1:0;
-        info.work_group_head_num= 1;
+    //Workload information. G = groups in the region R. Stage 1: every group takes n = floor(B*H / G) heads (or
+    //1 head, groups < B*H only, when B*H < G), which leaves the last B*H % G heads unprocessed when B*H > G and
+    //G does not divide B*H. That case (ATTN_HEADS_UNEVEN, a compile-time constant) now takes n = ceil(B*H / G)
+    //heads per group and the last groups fewer or none; every other case keeps the stage-1 code. Clusters
+    //outside R do no work.
+    if (ATTN_HEADS_UNEVEN)
+    {
+        uint32_t total_heads    = info.batch_size * info.head_num;
+        uint32_t num_groups     = info.group.grid_x_num * info.group.grid_y_num;
+        info.work_group_head_num    = (total_heads + num_groups - 1) / num_groups;
+        info.work_group_head_start  = in_region ? info.work_group_head_num * info.group.this_grid_id : 0;
+        info.work_group_enable      = (in_region && info.work_group_head_start < total_heads)? 1:0;
+        if (info.work_group_enable && info.work_group_head_start + info.work_group_head_num > total_heads)
+            info.work_group_head_num = total_heads - info.work_group_head_start;
+    } else {
+        info.work_group_enable      = 1;
+        info.work_group_head_num    = (info.batch_size * info.head_num) / (info.group.grid_x_num * info.group.grid_y_num);
+        if (info.work_group_head_num == 0){
+            info.work_group_enable  = (info.group.this_grid_id < (info.batch_size * info.head_num))? 1:0;
+            info.work_group_head_num= 1;
+        }
+        info.work_group_head_start  = info.work_group_head_num * info.group.this_grid_id;
+        if (!in_region) info.work_group_enable = 0;
     }
-    info.work_group_head_start  = info.work_group_head_num * info.group.this_grid_id;
     info.HBM_Q                  = Q_base_address + info.work_group_head_start * info.head_dimemsion * info.q_sequence_length  * DATA_TYPE_BYTE;
     info.HBM_K                  = K_base_address + info.work_group_head_start * info.head_dimemsion * info.kv_sequence_length * DATA_TYPE_BYTE;
     info.HBM_V                  = V_base_address + info.work_group_head_start * info.head_dimemsion * info.kv_sequence_length * DATA_TYPE_BYTE;
