@@ -470,6 +470,18 @@ void SummaGEMMRun(SummaGEMMInfo * info)
                 //Storing
                 if (info->group_reduction == 1)
                 {
+                    //splitK: group 0 reduces this step's Z from every group right after the barrier (in the next
+                    //step, or after the loop for the last one), so every cluster's RedMulE must have finished the
+                    //step's last K tile before the barrier. Before, the wait came after it: group 0 could read a
+                    //Z buffer still being written (wrong second half of the last M tile, e.g. 50x720x1440
+                    //x1y1g64). Reduction builds only.
+                    if (GEMM_SUMMA_GROUP_REDUCE)
+                    {
+                        if (flex_is_first_core())
+                        {
+                            flex_redmule_wait();
+                        }
+                    }
                     flex_global_barrier_xy();
                 } else {
                     grid_sync_group_barrier_xy(&(info->group));
