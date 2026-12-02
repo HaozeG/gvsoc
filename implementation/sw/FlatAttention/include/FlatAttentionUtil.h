@@ -473,6 +473,10 @@ inline void flat_attention_redsum_rowwise(FlatAttentionInfo* info, uint32_t offs
 }
 
 
+// Rows per Spatz core (Br / sy / spatz cores) mod 16. The row loops below are unrolled by 16; the remainder loop
+// (C9) is compiled only when this is non-zero, so configurations with whole multiples of 16 get the stage-1 code.
+#define ATTN_SPATZ_ROWS_REM ((ATTN_FLATTEN_SHAPE_Y / ATTN_FLATTEN_SCALE_Y / ARCH_SPATZ_ATTACED_CORES) % 16)
+
 #define REPEAT_1(x) x
 #define REPEAT_2(x) REPEAT_1(x) x
 #define REPEAT_4(x) REPEAT_2(x) REPEAT_2(x)
@@ -503,6 +507,18 @@ inline void flat_attention_vector_rowmax_MV_V(uint32_t num_cols, uint32_t num_ro
             M_src += num_cols * 2;\
         )
     }
+    //remainder rows (C9): rows per Spatz core not a multiple of 16 (Br/sy = 96: 24 rows, 8 were skipped)
+    if (ATTN_SPATZ_ROWS_REM != 0) for (int i = 0; i < (num_rows%16); ++i)
+    {
+        REPEAT_1(\
+            asm volatile("vle" XSTR(DATA_TYPE_WIDTH) ".v v8,  (%0)" ::"r"(M_src));\
+            asm volatile("vfmul.vf v8, v8, fa5");\
+            asm volatile("vse" XSTR(DATA_TYPE_WIDTH) ".v v8,  (%0)" ::"r"(M_src));\
+            asm volatile(".word %0\n"::"i"(0x1e88b057):"a7") /*vfredmax.vx v0, a7, v8 --> Customized Instruction: v0[a7] = v0[a7] + RedMax(v8)*/; \
+            asm volatile("addi a7, a7, 1":::"a7"); \
+            M_src += num_cols * 2;\
+        )
+    }
     //Store back max value
     asm volatile("vsetvli %0, %1, e" XSTR(DATA_TYPE_WIDTH) ", m8, ta, ma" : "=r"(vl) : "r"(num_rows));
     asm volatile("vse" XSTR(DATA_TYPE_WIDTH) ".v v0,  (%0)" ::"r"(V_dst));
@@ -515,6 +531,19 @@ inline void flat_attention_vector_EXP_MV(uint32_t num_cols, uint32_t num_rows, u
     for (int i = 0; i < (num_rows/16); ++i)
     {
         REPEAT_16(\
+            asm volatile("fld fa5, (%0)" ::"r"(V_src));\
+            asm volatile("vle" XSTR(DATA_TYPE_WIDTH) ".v v8,  (%0)" ::"r"(M_src));\
+            asm volatile("vfsub.vf v8, v8, fa5");\
+            asm volatile(".word %0\n"::"i"(0x32041857)) /*vfexp.vv v16, v8*/; \
+            asm volatile("vse" XSTR(DATA_TYPE_WIDTH) ".v v16,  (%0)" ::"r"(M_src));\
+            M_src += num_cols * 2;\
+            V_src += 2;\
+        )
+    }
+    //remainder rows (C9): rows per Spatz core not a multiple of 16 (Br/sy = 96: 24 rows, 8 were skipped)
+    if (ATTN_SPATZ_ROWS_REM != 0) for (int i = 0; i < (num_rows%16); ++i)
+    {
+        REPEAT_1(\
             asm volatile("fld fa5, (%0)" ::"r"(V_src));\
             asm volatile("vle" XSTR(DATA_TYPE_WIDTH) ".v v8,  (%0)" ::"r"(M_src));\
             asm volatile("vfsub.vf v8, v8, fa5");\
@@ -553,6 +582,16 @@ inline void flat_attention_vector_rowsum_M_V(uint32_t num_cols, uint32_t num_row
             M_src += num_cols * 2;\
         )
     }
+    //remainder rows (C9): rows per Spatz core not a multiple of 16 (Br/sy = 96: 24 rows, 8 were skipped)
+    if (ATTN_SPATZ_ROWS_REM != 0) for (int i = 0; i < (num_rows%16); ++i)
+    {
+        REPEAT_1(\
+            asm volatile("vle" XSTR(DATA_TYPE_WIDTH) ".v v8,  (%0)" ::"r"(M_src));\
+            asm volatile(".word %0\n"::"i"(0x0688b057):"a7") /*vfredsum.vx v0, a7, v8 --> Customized Instruction: v0[a7] = v0[a7] + RedSum(v8)*/; \
+            asm volatile("addi a7, a7, 1":::"a7"); \
+            M_src += num_cols * 2;\
+        )
+    }
     //Store back max value
     asm volatile("vsetvli %0, %1, e" XSTR(DATA_TYPE_WIDTH) ", m8, ta, ma" : "=r"(vl) : "r"(num_rows));
     asm volatile("vse" XSTR(DATA_TYPE_WIDTH) ".v v0,  (%0)" ::"r"(V_dst));
@@ -584,6 +623,18 @@ void flat_attention_vector_M_div_V(uint32_t num_cols, uint32_t num_rows, uint32_
             V_src += 2;\
         )
     }
+    //remainder rows (C9): rows per Spatz core not a multiple of 16 (Br/sy = 96: 24 rows, 8 were skipped)
+    if (ATTN_SPATZ_ROWS_REM != 0) for (int i = 0; i < (num_rows%16); ++i)
+    {
+        REPEAT_1(\
+            asm volatile("fld fa5, (%0)" ::"r"(V_src));\
+            asm volatile("vle" XSTR(DATA_TYPE_WIDTH) ".v v8,  (%0)" ::"r"(M_src));\
+            asm volatile("vfdiv.vf v8, v8, fa5");\
+            asm volatile("vse" XSTR(DATA_TYPE_WIDTH) ".v v8,  (%0)" ::"r"(M_src));\
+            M_src += num_cols * 2;\
+            V_src += 2;\
+        )
+    }
 }
 
 void flat_attention_vector_M_mul_V(uint32_t num_cols, uint32_t num_rows, uint32_t M_src, uint32_t V_src){
@@ -592,6 +643,18 @@ void flat_attention_vector_M_mul_V(uint32_t num_cols, uint32_t num_rows, uint32_
     for (int i = 0; i < (num_rows/16); ++i)
     {
         REPEAT_16(\
+            asm volatile("fld fa5, (%0)" ::"r"(V_src));\
+            asm volatile("vle" XSTR(DATA_TYPE_WIDTH) ".v v8,  (%0)" ::"r"(M_src));\
+            asm volatile("vfmul.vf v8, v8, fa5");\
+            asm volatile("vse" XSTR(DATA_TYPE_WIDTH) ".v v8,  (%0)" ::"r"(M_src));\
+            M_src += num_cols * 2;\
+            V_src += 2;\
+        )
+    }
+    //remainder rows (C9): rows per Spatz core not a multiple of 16 (Br/sy = 96: 24 rows, 8 were skipped)
+    if (ATTN_SPATZ_ROWS_REM != 0) for (int i = 0; i < (num_rows%16); ++i)
+    {
+        REPEAT_1(\
             asm volatile("fld fa5, (%0)" ::"r"(V_src));\
             asm volatile("vle" XSTR(DATA_TYPE_WIDTH) ".v v8,  (%0)" ::"r"(M_src));\
             asm volatile("vfmul.vf v8, v8, fa5");\
