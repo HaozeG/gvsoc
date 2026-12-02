@@ -180,7 +180,9 @@ SummaGEMMInfo SummaGEMMAnaylze(
 #else
     info.Z_tile_base            = Z_address + Z_address_group_gap * info.group.this_grid_id + info.cluster_in_group_id_y * M_tile * N_size * DATA_TYPE_BYTE + info.cluster_in_group_id_x * N_tile * DATA_TYPE_BYTE;
 #endif
-    info.X_tile_M_iter_offset   = info.summa_group_x * M_tile * K_size * DATA_TYPE_BYTE;
+    //M is split over the group's rows: step summa_group_y (C6; stage 1 stepped summa_group_x, wrong for non-square
+    //groups with M_iter > 1). Square-group builds keep the stage-1 expression (same value, same code).
+    info.X_tile_M_iter_offset   = (GEMM_SUMMA_SCALE_X == GEMM_SUMMA_SCALE_Y ? info.summa_group_x : info.summa_group_y) * M_tile * K_size * DATA_TYPE_BYTE;
     info.X_tile_N_iter_offset   = 0;
     info.X_tile_K_iter_offset   = K_tile * DATA_TYPE_BYTE;
     info.W_tile_M_iter_offset   = 0;
