@@ -479,6 +479,19 @@ void SummaGEMMRun(SummaGEMMInfo * info)
                 uint32_t tmp_z = DMA_L1_Z;
                 DMA_L1_Z = REDMULE_L1_Z;
                 REDMULE_L1_Z = tmp_z;
+                //splitK (C5): only group 0 (store_active) stores and clears its Z buffers; the other groups would
+                //accumulate the next-but-one step onto the partial sums of two steps ago. Clear the buffer the
+                //next step accumulates into. Group 0 reduced it during this step, before the global barrier above.
+                //Only from the third step on, so runs with <= 2 (m, n) steps execute exactly as before.
+                if (GEMM_SUMMA_GROUP_REDUCE && info->group_reduction == 1 && info->store_active == 0 && flex_is_dm_core())
+                {
+                    uint32_t step = m * info->N_iter + n;
+                    if (step >= 1 && step + 1 < info->M_iter * info->N_iter)
+                    {
+                        flex_dma_async_1d(REDMULE_L1_Z,zomem(0),info->L1_Z_size);
+                        flex_dma_async_wait_all();
+                    }
+                }
                 if (flex_is_first_core())
                 {
                     flex_redmule_wait();
