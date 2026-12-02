@@ -6,6 +6,7 @@
 #include "flex_redmule.h"
 #include "flex_dma_pattern.h"
 #include "flex_group_barrier.h"
+#include "../../common/region.h"
 
 typedef struct SummaGEMMInfo
 {
@@ -86,7 +87,16 @@ typedef struct SummaGEMMInfo
     uint32_t                    L1_W_size;
     uint32_t                    L1_Z_size;
 
+    //Region (sw/common/region.h); appended so the stage-1 fields keep their offsets
+    uint16_t                    reduce_row_mask;    /* splitK reduction: same in-group position in the active groups */
+    uint16_t                    reduce_col_mask;
+
 }SummaGEMMInfo;
+
+// splitK reduction masks (C4). Builds without GEMM_SUMMA_GROUP_REDUCE never reduce; they keep the stage-1
+// expression so that their code is unchanged.
+#define SUMMA_REDUCE_ROW_MASK(info) (GEMM_SUMMA_GROUP_REDUCE ? (info)->reduce_row_mask : (uint16_t)~(info)->group.wakeup_row_mask)
+#define SUMMA_REDUCE_COL_MASK(info) (GEMM_SUMMA_GROUP_REDUCE ? (info)->reduce_col_mask : (uint16_t)~(info)->group.wakeup_col_mask)
 
 SummaGEMMInfo SummaGEMMAnaylze(
     uint64_t                    X_address,
@@ -127,17 +137,25 @@ SummaGEMMInfo SummaGEMMAnaylze(
     info.summa_groups           = num_group;
 
 
-    //Group infomation
+    //Group infomation: groups numbered row-major over the region R (sw/common/region.h; default the whole chip),
+    //positions region-relative; clusters outside R, or in a group >= summa_groups, are inactive
     FlexPosition pos            = get_pos(flex_get_cluster_id());
     info.cluster_pos            = pos;
     info.cluster_global_id      = flex_get_cluster_id();
-    info.group                  = grid_sync_group_init(info.summa_group_x,info.summa_group_y);
-    info.cluster_in_group_id_x  = pos.x % info.group.grid_x_dim;
-    info.cluster_in_group_id_y  = pos.y % info.group.grid_y_dim;
+    uint32_t in_region;
+    info.group                  = region_group_init(info.summa_group_x,info.summa_group_y,&in_region);
+    FlexPosition rel            = region_rel_pos(pos);
+    info.cluster_in_group_id_x  = rel.x % info.group.grid_x_dim;
+    info.cluster_in_group_id_y  = rel.y % info.group.grid_y_dim;
     info.cluster_in_group_id    = info.cluster_in_group_id_x + info.group.this_grid_cluster_num_x * info.cluster_in_group_id_y;
-    info.cluster_active         = info.group.this_grid_id < info.summa_groups ? 1 : 0;
-    info.cluster_for_rowwise    = ((info.cluster_in_group_id_x % info.group.grid_y_dim) == (info.cluster_in_group_id_y % info.group.grid_x_dim) && (info.cluster_in_group_id_x == (pos.y % info.group.grid_x_dim)))? 1 : 0;
-    info.cluster_for_colwise    = ((info.cluster_in_group_id_x % info.group.grid_y_dim) == (info.cluster_in_group_id_y % info.group.grid_x_dim) && (info.cluster_in_group_id_y == (pos.x % info.group.grid_y_dim)))? 1 : 0;
+    info.cluster_active         = (in_region && info.group.this_grid_id < info.summa_groups) ? 1 : 0;
+    info.cluster_for_rowwise    = ((info.cluster_in_group_id_x % info.group.grid_y_dim) == (info.cluster_in_group_id_y % info.group.grid_x_dim) && (info.cluster_in_group_id_x == (rel.y % info.group.grid_x_dim)))? 1 : 0;
+    info.cluster_for_colwise    = ((info.cluster_in_group_id_x % info.group.grid_y_dim) == (info.cluster_in_group_id_y % info.group.grid_x_dim) && (info.cluster_in_group_id_y == (rel.x % info.group.grid_y_dim)))? 1 : 0;
+    //splitK reduction masks: only the active groups (C4; stage 1 used ~wakeup masks, i.e. every group of the chip).
+    //Reduction-only code is compiled only for configurations with GEMM_SUMMA_GROUP_REDUCE set (a compile-time
+    //constant), so the other builds keep the stage-1 code exactly.
+    if (GEMM_SUMMA_GROUP_REDUCE)
+        region_group_reduction_masks(&info.group, info.summa_groups, &info.reduce_row_mask, &info.reduce_col_mask);
 
     info.M_iter                 = (M_size + info.summa_group_y * M_tile - 1) / (info.summa_group_y * M_tile);
     info.N_iter                 = info.group_splitN? (((N_size / info.summa_groups) + info.summa_group_x * N_tile - 1) / (info.summa_group_x * N_tile)) : (N_size + info.summa_group_x * N_tile - 1) / (info.summa_group_x * N_tile);
@@ -147,7 +165,7 @@ SummaGEMMInfo SummaGEMMAnaylze(
     info.store_n                = 0;
     info.store_step             = (info.summa_group_x + info.K_iter - 1) / info.K_iter;
     info.store_id               = info.summa_group_x;
-    info.store_id_offset        = pos.y % info.summa_group_x;
+    info.store_id_offset        = rel.y % info.summa_group_x;
     info.store_active           = (info.group_reduction == 0) ? 1 : (info.group.this_grid_id == 0)? 1 : 0;
 #if GEMM_RESHA_X_FROM_ENABLE == 1
     info.X_tile_base_offset     = info.cluster_in_group_id_y * M_tile * K_size * DATA_TYPE_BYTE;
@@ -395,8 +413,8 @@ void SummaGEMMRun(SummaGEMMInfo * info)
                                         DMA_L1_Z/*src_offset*/,
                                         info->L1_Z_size/*transfer_size*/,
                                         COLLECTIVE_REDSUM_TYPE/*fmt*/,
-                                        ~info->group.wakeup_row_mask/*row_mask*/,
-                                        ~info->group.wakeup_col_mask/*col_mask*/);
+                                        SUMMA_REDUCE_ROW_MASK(info)/*row_mask*/,
+                                        SUMMA_REDUCE_COL_MASK(info)/*col_mask*/);
                                     flex_dma_async_wait_all(); // Wait for iDMA Finishing
                                 }
                                 //Store Z
@@ -479,8 +497,8 @@ void SummaGEMMRun(SummaGEMMInfo * info)
                     DMA_L1_Z/*src_offset*/,
                     info->L1_Z_size/*transfer_size*/,
                     COLLECTIVE_REDSUM_TYPE/*fmt*/,
-                    ~info->group.wakeup_row_mask/*row_mask*/,
-                    ~info->group.wakeup_col_mask/*col_mask*/);
+                    SUMMA_REDUCE_ROW_MASK(info)/*row_mask*/,
+                    SUMMA_REDUCE_COL_MASK(info)/*col_mask*/);
                 flex_dma_async_wait_all(); // Wait for iDMA Finishing
             }
             //Store Z
@@ -516,6 +534,13 @@ void SummaGEMMRun(SummaGEMMInfo * info)
                 info->M_tile /*repeat*/); //Start 2D iDMA
 #endif
             flex_dma_async_wait_all(); // Wait for iDMA Finishing
+        }
+    } else if (GEMM_SUMMA_GROUP_REDUCE && info->group_reduction == 1) {
+        //inactive clusters (outside the region or beyond summa_groups) take part in the per-step global barriers
+        //of the splitK run, so that every cluster calls flex_global_barrier_xy() the same number of times
+        for (uint32_t s = 0; s < info->M_iter * info->N_iter; ++s)
+        {
+            flex_global_barrier_xy();
         }
     }
 
