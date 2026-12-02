@@ -40,7 +40,7 @@ cluster takes part in every global barrier.
 | R-C4 | SummaGEMM splitK reduction masks select only the active groups (G a power of two: an aligned W x H block at the origin). Before, they selected every group of the chip, so runs with fewer than 64 active clusters were wrong. The masks are unchanged for a full chip | `966f008` |
 | R-C4b | SummaGEMM splitK: inactive clusters run the per-step global barriers too. Before, they skipped them and ran ahead into `main`'s timer and check barriers, so stage-1 splitK runs with fewer than 64 active clusters had misaligned barriers (their times are suspect) | `966f008` |
 | R-C5 | SummaGEMM splitK with `M_iter * N_iter >= 3`: only group 0 cleared its Z buffers, so the other groups accumulated onto stale partial sums from the third step on. Non-storing groups now zero the next accumulation buffer after the end-of-step barrier (from the third step only) | `df8c107` |
-| R-C5b | SummaGEMM splitK: each cluster waited for RedMulE only after the end-of-step global barrier, so group 0 could reduce a Z buffer whose last K tile was still being written. With R-C5 alone, 50x720x1440 x1y1g64 still had 2300 bad elements. The first core now waits before the barrier (reduction builds only). This costs time: splitK picks get 7-10 % slower | `c4f8bcc` |
+| R-C5b | SummaGEMM splitK: each cluster waited for RedMulE only after the end-of-step global barrier, so group 0 could reduce a Z buffer whose last K tile was still being written. With R-C5 alone, 50x720x1440 x1y1g64 still had 2300 bad elements. The first core now waits before the barrier (reduction builds only). This costs time: over the 28 splitK picks of the stage-1 plans, +0.02 to +11.3 % (S2 regression; output unchanged, same max ulp) | `c4f8bcc` |
 | R-GI | `region_group_init` fixes the grid in place. Returning the struct by value compiled to a Spatz vector copy on the stack, which crashed GVSoC in every region GEMM run | `b8aecc7` |
 | R-C6 | SummaGEMM: X stepped along M by `summa_group_x`; now `summa_group_y`. Before, non-square groups with `M_iter > 1` were wrong | `7810f4e` |
 | R-C9a | FlatAttention Spatz row helpers looped `num_rows/16` times with a 16-fold body, `num_rows = Br/sy/4`. At `Br/sy = 96` (24 rows per core) 8 rows were skipped. A remainder loop now runs, compiled only when `(Br/sy/4) % 16 != 0` | `3eb5bb0` |
@@ -54,7 +54,7 @@ At the default region (no region fields) the kernels build to the stage-1 code:
   `(Br/sy/4) % 16 == 0` and whose head split is even), and square-group SummaGEMM builds without group reduction.
 * One add with swapped operands: Activation and Eltwise.
 * Changed code: splitK builds (C4, C5, R-C5b) and non-square-group SummaGEMM (C6). For non-square splitN the
-  change is only code placement (+0.5 to +0.9 %). For splitK, R-C5b adds real waiting (+7 to +10 %).
+  change is only code placement (+0.5 to +0.9 %). For splitK, R-C5b adds real waiting (+0.02 to +11.3 % over 28 splitK picks).
 
 To keep the default-region code identical, several fixes are selected at compile time from the kernel
 configuration: `REGION_IS_CHIP`, `GEMM_SUMMA_GROUP_REDUCE`, square groups, `ATTN_SPATZ_ROWS_REM` and
