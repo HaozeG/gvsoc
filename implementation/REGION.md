@@ -33,6 +33,8 @@ cluster takes part in every global barrier.
 
 ## Fixes (wiki patch-log IDs)
 
+The wiki patch log (`memories/patches/softhier-kernel-repo.md`) files these as F40-F53: R-IF F40, R-C1 F41, R-C4 F42, R-C4b F43, R-C5 F44, R-C5b F45, R-C6 F46, R-C9a F47, R-C9b F48, R-C11 F49, R-GI F50, R-L7 F51, R-L7b F52, R-TPL F53.
+
 | ID | Fix | Commit |
 | --- | --- | --- |
 | R-C1 | SummaGEMM, FlatAttention: group ids, in-group ids, diagonal loaders and the GEMM store offset use region-relative positions; `grid_x_num = Rx / gx`; clusters outside R are inactive | `966f008`, `6ce92a6` |
