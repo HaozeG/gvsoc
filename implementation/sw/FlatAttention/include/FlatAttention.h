@@ -1165,6 +1165,17 @@ void flatasync_run(FlatAttentionInfo* info){
             //Set A:  < n > O = O*e
             if (valid && (iter_j != 0))
             {
+                //L7: upstream passed (d / spatz cores, Br_s): each core scaled 16-column pieces of O with the
+                //wrong e entries (read past its e slice), so every async run with Tc > 1 was wrong. The arguments
+                //now match Set B and flatcoll_run. Tc = 1 never reaches this line; it keeps the upstream call so
+                //its binary stays identical (ATTN_KV_TILES, compile-time).
+                if (ATTN_KV_TILES > 1)
+                flat_attention_vector_M_mul_V(
+                    info->d,
+                    info->Br_s / ARCH_SPATZ_ATTACED_CORES,
+                    info->L1SP_O,
+                    info->L1SP_e);
+                else
                 flat_attention_vector_M_mul_V(
                     info->d / ARCH_SPATZ_ATTACED_CORES,
                     info->Br_s,

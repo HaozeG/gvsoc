@@ -40,6 +40,9 @@ inline fp16 asm_fp16_sqrt_fp32(float fa) {
 #define ATTN_REGION_GROUPS  ((REGION_RX / ATTN_FLATTEN_SCALE_X) * (REGION_RY / ATTN_FLATTEN_SCALE_Y))
 #define ATTN_HEADS_UNEVEN   (ATTN_REGION_GROUPS > 0 && ATTN_TOTAL_HEADS > ATTN_REGION_GROUPS && (ATTN_TOTAL_HEADS % (ATTN_REGION_GROUPS > 0 ? ATTN_REGION_GROUPS : 1)) != 0)
 
+// KV blocks per head, Tc = kv / Bc (compile time; flatasync_run, L7)
+#define ATTN_KV_TILES       (ATTN_KV_SEQUENCE_LENGTH / ATTN_FLATTEN_SHAPE_X)
+
 typedef struct FlatAttentionInfo
 {
     //Validation
