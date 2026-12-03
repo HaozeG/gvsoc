@@ -8,7 +8,7 @@ runs at a time; the clusters outside R are idle.
 
 | Where | What |
 | --- | --- |
-| kernel config class (`config/kernels/*.py`, any run config) | `region_x0`, `region_y0`, `region_rx`, `region_ry`; `None` or missing means the whole chip on that axis (origin 0, side `ARCH_NUM_CLUSTER_X` / `_Y`) |
+| kernel config class (`config/kernels/*.py`, any run config) | `region_x0`, `region_y0`, `region_rx`, `region_ry`; `None` or missing means the whole chip on that axis (origin 0, side `ARCH_NUM_CLUSTER_X` / `_Y`). The templates set the `None` defaults first, before `self.dtype`, so a run config may set the fields again just before `self.dtype` (R-TPL) |
 | `scripts/kernels/*_config.py` via `utils/kernel_configuration.region_appendix()` | each field that is set becomes `#define REGION_X0 <v>` (also `_Y0`, `_RX`, `_RY`) in the kernel header. The fields are removed from the generic `uint64_t` dump. A config without them produces a byte-identical header. |
 | `sw/common/region.h` | defaults the missing defines to the whole chip and checks at compile time that the sides are powers of two, R lies inside the mesh, and `x0 % Rx == 0` and `y0 % Ry == 0`. Helpers: `region_contains`, `region_rel_pos`, `region_row_rank` / `REGION_ROW_START` (row kernels), `region_group_init` (group grid over R), `region_group_reduction_masks` (splitK) |
 
@@ -45,6 +45,9 @@ cluster takes part in every global barrier.
 | R-C6 | SummaGEMM: X stepped along M by `summa_group_x`; now `summa_group_y`. Before, non-square groups with `M_iter > 1` were wrong | `7810f4e` |
 | R-C9a | FlatAttention Spatz row helpers looped `num_rows/16` times with a 16-fold body, `num_rows = Br/sy/4`. At `Br/sy = 96` (24 rows per core) 8 rows were skipped. A remainder loop now runs, compiled only when `(Br/sy/4) % 16 != 0` | `3eb5bb0` |
 | R-C9b | FlatAttention head coverage: `floor(B*H/G)` heads per group dropped the last `B*H % G` heads when `B*H > G`; now `ceil`, with the last groups taking fewer heads or none (compile-time `ATTN_HEADS_UNEVEN`) | `6ce92a6` |
+| R-L7 | FlatAttention async, `O = O*e` of set A (`flatasync_run`, phase 4) passed `(d / spatz cores, Br_s)` instead of `(d, Br_s / spatz cores)`, so each Spatz core rescaled O with the wrong e entries. Every async run with more than one KV block per head (`Tc = kv / Bc > 1`) was wrong, on any region and at 8 x 8 (stage-1 limits L6, L7: the "sx < 8" pattern was only correlated, since the passing settings all had `Bc = kv`). Compiled only when `ATTN_KV_TILES > 1` | `bb971f7` |
+| R-L7b | FlatAttention async with `sx = 1`: the four row Redmax/Redsum blocks are skipped, and with them the group barriers, which contain `flex_intra_cluster_sync`. The DM core's `m => mr` and `l => lr` copies then raced the Spatz rowmax/rowsum. An intra-cluster sync takes each skipped block's place; compiled only when `ATTN_FLATTEN_SCALE_X == 1` | `c731835` |
+| R-TPL | config templates: the `self.region_* = None` lines came last and overrode region fields that a run config inserts before `self.dtype`, so those runs used the whole chip. The defaults now come before `self.dtype`. Headers without region fields are byte-identical | `cd8c7ed` |
 | R-C11 | row kernels: rank and stride over R | `ae595a9` |
 | R-IF | region interface: config fields, `REGION_*` defines, `sw/common/region.h` | `174acad` |
 
@@ -57,8 +60,10 @@ At the default region (no region fields) the kernels build to the stage-1 code:
   change is only code placement (+0.5 to +0.9 %). For splitK, R-C5b adds real waiting (+0.02 to +11.3 % over 28 splitK picks).
 
 To keep the default-region code identical, several fixes are selected at compile time from the kernel
-configuration: `REGION_IS_CHIP`, `GEMM_SUMMA_GROUP_REDUCE`, square groups, `ATTN_SPATZ_ROWS_REM` and
-`ATTN_HEADS_UNEVEN`. This matters because the simulated time depends on code placement: moving `main` by 16 bytes
+configuration: `REGION_IS_CHIP`, `GEMM_SUMMA_GROUP_REDUCE`, square groups, `ATTN_SPATZ_ROWS_REM`,
+`ATTN_HEADS_UNEVEN`, `ATTN_KV_TILES > 1` (R-L7) and `ATTN_FLATTEN_SCALE_X == 1` (R-L7b). Async builds with `Tc = 1` and
+`sx > 1` compile R-L7 and R-L7b out; checked on the 8 x 8 vision W1 pick `s8x4_b1024x1024` and 8 x 4
+`s8x4_b1024x1024`, `s8x2_b512x1024` (debug-stripped ELF identical to `25594ea`, same ns). This matters because the simulated time depends on code placement: moving `main` by 16 bytes
 changed RMSNorm 50x720 from 1594 ns to 1703 ns.
 
 ## Remaining limits (restrict region configuration or the opt functions)
@@ -70,4 +75,3 @@ changed RMSNorm 50x720 from 1594 ns to 1703 ns.
 | L3 | splitK (group reduction) needs a power-of-two group number, so that the active groups form one aligned block | GEMM splitK group counts |
 | L4 | FlatAttention async mode processes heads in pairs (`hn = heads/2`): each group's head count must be even (with R-C9b, also the last group's) | attention async settings |
 | L5 | FlatAttention `Br/sy` must be a multiple of 4 (whole rows per Spatz core) | attention row tiles |
-| L6 | FlatAttention `12x1024x1024x64 async_s4x8_b1024x512` fails its output check (Br_s = 128, so not R-C9a); cause not investigated | attention async settings with large blocks |
