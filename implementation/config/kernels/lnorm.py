@@ -23,13 +23,14 @@ class LayerNorm:
 
     def __init__(self):
 
-        self.dtype                   = 'fp16'   # fp16 only
-        self.m_size                  = 1024     # tokens
-        self.n_size                  = 768      # hidden size
-        self.eps                     = 1e-6
         ## [Region]: clusters x0 <= x < x0 + rx, y0 <= y < y0 + ry of the mesh the kernel runs on (REGION.md);
         ##           sides powers of two, origin a multiple of the side; None: the whole chip on that axis
+        ##           (defaults first: a run config may set the fields again before self.dtype)
         self.region_x0               = None
         self.region_y0               = None
         self.region_rx               = None
         self.region_ry               = None
+        self.dtype                   = 'fp16'   # fp16 only
+        self.m_size                  = 1024     # tokens
+        self.n_size                  = 768      # hidden size
+        self.eps                     = 1e-6

@@ -20,6 +20,13 @@ class FlatAttetion:
 
     def __init__(self):
 
+        ## [Region]: clusters x0 <= x < x0 + rx, y0 <= y < y0 + ry of the mesh the kernel runs on (REGION.md);
+        ##           sides powers of two, origin a multiple of the side; None: the whole chip on that axis
+        ##           (defaults first: a run config may set the fields again before self.dtype)
+        self.region_x0               = None
+        self.region_y0               = None
+        self.region_rx               = None
+        self.region_ry               = None
         #Attention parameters
         self.dtype                   = 'fp16'
         self.kv_sequence_length      = 512
@@ -40,9 +47,3 @@ class FlatAttetion:
         self.flatten_shape_y         = 512
         ## [Async]: Whether to enable asynchronous execution
         self.flatten_async           = 1
-        ## [Region]: clusters x0 <= x < x0 + rx, y0 <= y < y0 + ry of the mesh the kernel runs on (REGION.md);
-        ##           sides powers of two, origin a multiple of the side; None: the whole chip on that axis
-        self.region_x0               = None
-        self.region_y0               = None
-        self.region_rx               = None
-        self.region_ry               = None
