@@ -666,6 +666,9 @@ void flatasync_run(FlatAttentionInfo* info){
                 info->L1_m_size);
             grid_sync_group_barrier_xy(&(info->group));
         }
+        //L7b: sx = 1 skips the group barriers above, and with them the intra-cluster sync they contain; the
+        //DM core's copies m => mr and l => lr then raced the Spatz cores (compile-time, sx > 1 builds unchanged)
+        else if (ATTN_FLATTEN_SCALE_X == 1 && _valid) flex_intra_cluster_sync();
 
         //Set B: <n-1> e=exp(mr-m)
         if (_valid && _iter_j != 0)
@@ -818,6 +821,7 @@ void flatasync_run(FlatAttentionInfo* info){
                 info->L1_l_size);
             grid_sync_group_barrier_xy(&(info->group));
         }
+        else if (ATTN_FLATTEN_SCALE_X == 1 && _valid) flex_intra_cluster_sync(); //L7b
 
         //Set B: <n-1> l=e*lr+l
         if (_valid && (_iter_j != 0))
@@ -990,6 +994,7 @@ void flatasync_run(FlatAttentionInfo* info){
                 info->L1_m_size);
             grid_sync_group_barrier_xy(&(info->group));
         }
+        else if (ATTN_FLATTEN_SCALE_X == 1 && valid) flex_intra_cluster_sync(); //L7b
 
         //Set A: < n > e=exp(mr-m)
         if (info->spatz_attached && valid && iter_j != 0)
@@ -1139,6 +1144,7 @@ void flatasync_run(FlatAttentionInfo* info){
                 info->L1_l_size);
             grid_sync_group_barrier_xy(&(info->group));
         }
+        else if (ATTN_FLATTEN_SCALE_X == 1 && valid) flex_intra_cluster_sync(); //L7b
 
         //Set A: < n > l=e*lr+l
         if (valid && (iter_j != 0))
