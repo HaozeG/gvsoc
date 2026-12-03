@@ -54,10 +54,13 @@ cluster takes part in every global barrier.
 At the default region (no region fields) the kernels build to the stage-1 code:
 
 * Binary-identical to `3a24d2c`: RMSNorm, LayerNorm, RoPE, FlatAttention (every configuration whose
-  `(Br/sy/4) % 16 == 0` and whose head split is even), and square-group SummaGEMM builds without group reduction.
+  `(Br/sy/4) % 16 == 0` and whose head split is even, except the async builds below), and square-group SummaGEMM
+  builds without group reduction.
 * One add with swapped operands: Activation and Eltwise.
 * Changed code: splitK builds (C4, C5, R-C5b) and non-square-group SummaGEMM (C6). For non-square splitN the
   change is only code placement (+0.5 to +0.9 %). For splitK, R-C5b adds real waiting (+0.02 to +11.3 % over 28 splitK picks).
+  FlatAttention async with `Tc > 1` (R-L7) or `sx = 1` (R-L7b, any Tc): these were wrong before, so no stage-1
+  time is valid for them. No stage-1 async run that passed had `Tc > 1` or `sx = 1`.
 
 To keep the default-region code identical, several fixes are selected at compile time from the kernel
 configuration: `REGION_IS_CHIP`, `GEMM_SUMMA_GROUP_REDUCE`, square groups, `ATTN_SPATZ_ROWS_REM`,
