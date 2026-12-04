@@ -476,6 +476,14 @@ inline void flat_attention_redsum_rowwise(FlatAttentionInfo* info, uint32_t offs
 }
 
 
+// fa5 read-after-write sync (H1b small-tile fix). Each `fld fa5` below is an FP instruction, which the Snitch core
+// offloads to its FP subsystem; the Spatz `.vf` instruction that follows runs on the integer side and reads fa5
+// directly. Nothing orders the two, so the vector op can see a stale fa5. On H1b (9 cores, 8 Spatz) with per-cluster
+// score tiles <= 4096 elements this happened in the first softmax phase of each cluster and the cluster's first row
+// block came out wrong (28 of 50 pilot runs). `fmv.x.w` reads fa5 back into an integer register, which makes the
+// integer core wait for the load; a plain `addi` in the same place does not fix it, a delay does.
+#define ATTN_FA5_SYNC() asm volatile("fmv.x.w t6, fa5" ::: "t6")
+
 // Rows per Spatz core (Br / sy / spatz cores) mod 16. The row loops below are unrolled by 16; the remainder loop
 // (C9) is compiled only when this is non-zero, so configurations with whole multiples of 16 get the stage-1 code.
 #define ATTN_SPATZ_ROWS_REM ((ATTN_FLATTEN_SHAPE_Y / ATTN_FLATTEN_SCALE_Y / ARCH_SPATZ_ATTACED_CORES) % 16)
@@ -493,6 +501,7 @@ inline void flat_attention_redsum_rowwise(FlatAttentionInfo* info, uint32_t offs
 inline void flat_attention_vector_rowmax_MV_V(uint32_t num_cols, uint32_t num_rows, uint32_t M_src, uint32_t V_src, uint32_t V_dst, attn_data_t sqrt_dim){
     uint32_t vl;
     asm volatile("fld fa5, (%0)" ::"r"(&sqrt_dim));
+    ATTN_FA5_SYNC();
     asm volatile("li a7, 0":::"a7");
     //load V_src
     asm volatile("vsetvli %0, %1, e" XSTR(DATA_TYPE_WIDTH) ", m8, ta, ma" : "=r"(vl) : "r"(num_rows));
@@ -535,6 +544,7 @@ inline void flat_attention_vector_EXP_MV(uint32_t num_cols, uint32_t num_rows, u
     {
         REPEAT_16(\
             asm volatile("fld fa5, (%0)" ::"r"(V_src));\
+            ATTN_FA5_SYNC();\
             asm volatile("vle" XSTR(DATA_TYPE_WIDTH) ".v v8,  (%0)" ::"r"(M_src));\
             asm volatile("vfsub.vf v8, v8, fa5");\
             asm volatile(".word %0\n"::"i"(0x32041857)) /*vfexp.vv v16, v8*/; \
@@ -548,6 +558,7 @@ inline void flat_attention_vector_EXP_MV(uint32_t num_cols, uint32_t num_rows, u
     {
         REPEAT_1(\
             asm volatile("fld fa5, (%0)" ::"r"(V_src));\
+            ATTN_FA5_SYNC();\
             asm volatile("vle" XSTR(DATA_TYPE_WIDTH) ".v v8,  (%0)" ::"r"(M_src));\
             asm volatile("vfsub.vf v8, v8, fa5");\
             asm volatile(".word %0\n"::"i"(0x32041857)) /*vfexp.vv v16, v8*/; \
@@ -619,6 +630,7 @@ void flat_attention_vector_M_div_V(uint32_t num_cols, uint32_t num_rows, uint32_
     {
         REPEAT_16(\
             asm volatile("fld fa5, (%0)" ::"r"(V_src));\
+            ATTN_FA5_SYNC();\
             asm volatile("vle" XSTR(DATA_TYPE_WIDTH) ".v v8,  (%0)" ::"r"(M_src));\
             asm volatile("vfdiv.vf v8, v8, fa5");\
             asm volatile("vse" XSTR(DATA_TYPE_WIDTH) ".v v8,  (%0)" ::"r"(M_src));\
@@ -631,6 +643,7 @@ void flat_attention_vector_M_div_V(uint32_t num_cols, uint32_t num_rows, uint32_
     {
         REPEAT_1(\
             asm volatile("fld fa5, (%0)" ::"r"(V_src));\
+            ATTN_FA5_SYNC();\
             asm volatile("vle" XSTR(DATA_TYPE_WIDTH) ".v v8,  (%0)" ::"r"(M_src));\
             asm volatile("vfdiv.vf v8, v8, fa5");\
             asm volatile("vse" XSTR(DATA_TYPE_WIDTH) ".v v8,  (%0)" ::"r"(M_src));\
@@ -647,6 +660,7 @@ void flat_attention_vector_M_mul_V(uint32_t num_cols, uint32_t num_rows, uint32_
     {
         REPEAT_16(\
             asm volatile("fld fa5, (%0)" ::"r"(V_src));\
+            ATTN_FA5_SYNC();\
             asm volatile("vle" XSTR(DATA_TYPE_WIDTH) ".v v8,  (%0)" ::"r"(M_src));\
             asm volatile("vfmul.vf v8, v8, fa5");\
             asm volatile("vse" XSTR(DATA_TYPE_WIDTH) ".v v8,  (%0)" ::"r"(M_src));\
@@ -659,6 +673,7 @@ void flat_attention_vector_M_mul_V(uint32_t num_cols, uint32_t num_rows, uint32_
     {
         REPEAT_1(\
             asm volatile("fld fa5, (%0)" ::"r"(V_src));\
+            ATTN_FA5_SYNC();\
             asm volatile("vle" XSTR(DATA_TYPE_WIDTH) ".v v8,  (%0)" ::"r"(M_src));\
             asm volatile("vfmul.vf v8, v8, fa5");\
             asm volatile("vse" XSTR(DATA_TYPE_WIDTH) ".v v8,  (%0)" ::"r"(M_src));\
